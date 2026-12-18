@@ -72,6 +72,39 @@ async function configure(pi, skill, prompt) {
   }, {});
 }
 
+test("structured prompts restore Pi read metadata and omit only pi-fff's extra grep rules", async () => {
+  const { registerPuiSkillLoader } = await loadCore();
+  const pi = fakePi(["read", "grep"]);
+  pi.getAllTools = () => [{ name: "read", description: "Read. Accepts approximate file paths and resolves them with fff before reading." }];
+  registerPuiSkillLoader(pi, fakeType());
+  const options = {
+    sections: {}, skills: [],
+    toolSnippets: { grep: "Search file contents (FFF-backed) with optional path/glob scope." },
+    toolGuidelines: { grep: [
+      "Prefer simple literal patterns over complex regex when possible.",
+      "Use path/glob/constraints to narrow scope before trying another grep.",
+      "Use outputMode=files_with_matches when content output is too noisy.",
+      "After one or two good greps, read the best matching file.",
+      "User rule",
+    ] },
+  };
+  const start = () => pi.handler("before_agent_start")({ systemPromptOptions: options }, {});
+  start();
+  start();
+  assert.equal(options.toolSnippets.read, "Read file contents");
+  assert.deepEqual(options.toolGuidelines.read, ["Use read to examine files instead of cat or sed."]);
+  assert.deepEqual(options.toolGuidelines.grep, ["User rule"]);
+  options.toolSnippets.read = "Custom read";
+  options.toolGuidelines.read = ["Custom rule"];
+  start();
+  assert.equal(options.toolSnippets.read, "Custom read");
+  assert.deepEqual(options.toolGuidelines.read, ["Custom rule"]);
+  pi.getAllTools = () => [{ name: "read", description: "Other reader" }];
+  delete options.toolSnippets.read;
+  start();
+  assert.equal(options.toolSnippets.read, undefined);
+});
+
 test("initial load returns SKILL.md and a compact sorted reference list", async (t) => {
   const { registerPuiSkillLoader, formatOriginalSkills } = await loadCore();
   const skill = makeSkill(t);
@@ -88,8 +121,29 @@ test("initial load returns SKILL.md and a compact sorted reference list", async 
   const result = await pi.tool.execute("call-1", { name: "prompting" });
   assert.match(text(result), /Instructions:\n# Prompting/);
   assert.match(text(result), /Available references: evaluation\.md, revision\.md/);
+  assert.match(text(result), /Reuse SKILL\.md above\. For needed references, call load_skill with the same name and a reference array of filenames\.$/);
   assert.equal(result.details.containsContent, true);
   assert.equal(result.details.kind, "skill");
+});
+
+test("skills without references do not suggest a reference call", async (t) => {
+  const { registerPuiSkillLoader } = await loadCore();
+  const pi = fakePi(["read", "load_skill"]);
+  registerPuiSkillLoader(pi, fakeType());
+  await configure(pi, makeSkill(t, { references: {} }), "work");
+  const result = await pi.tool.execute("main", { name: "prompting" });
+  assert.doesNotMatch(text(result), /Available references|reference array/);
+});
+
+test("the routing hint never displaces skill content at the line limit", async (t) => {
+  const { registerPuiSkillLoader, MAX_OUTPUT_LINES } = await loadCore();
+  const pi = fakePi();
+  registerPuiSkillLoader(pi, fakeType());
+  const body = "line\n".repeat(MAX_OUTPUT_LINES - 7) + "last";
+  await configure(pi, makeSkill(t, { body }), "work");
+  const result = text(await pi.tool.execute("main", { name: "prompting" }));
+  assert.equal(result.split("\n").length, MAX_OUTPUT_LINES);
+  assert.ok(result.endsWith(body + "\n\nAvailable references: evaluation.md, revision.md"));
 });
 
 test("routing policy is registered as constant base-system-prompt guidance", async () => {
@@ -98,11 +152,11 @@ test("routing policy is registered as constant base-system-prompt guidance", asy
   registerPuiSkillLoader(pi, fakeType());
 
   assert.deepEqual(pi.tool.promptGuidelines, [
-    "At the start of each task and at every material task or phase change, call `load_skill` for every directly matching skill, including each matching part of a mixed task. Skill descriptions are routing metadata for this selection.",
-    "If a skill match is unclear, inspect only enough of the work to decide whether to call `load_skill`.",
-    "After `load_skill` returns a skill, follow its instructions and load any required references before starting that work.",
-    "Do not call `load_skill` for skills merely adjacent to the work or for content already in context.",
-    "For skill references, pass `reference` to `load_skill` as one listed filename or a list (`.md` optional). Resolve other relative paths from the returned skill directory.",
+    "At task start and each material task or phase change, select every skill whose description directly matches any part of the work. Skip adjacent skills. Inspect only enough to resolve unclear matches.",
+    "Use `load_skill` instead of `read` or shell commands for SKILL.md and listed references, including repository skills.",
+    "Before starting the work, follow each matching skill and load its required references. Batch filenames in one `reference` array per skill when they fit.",
+    "Reuse skill and reference content already in context. Do not fetch it again through any tool unless fresh disk contents are needed for editing or verification.",
+    "Use file tools for those fresh reads or unsupported assets. Resolve relative paths from the skill directory.",
   ]);
 });
 
@@ -125,11 +179,11 @@ test("tool metadata leads with skill selection and documents loading results", a
   const pi = fakePi();
   registerPuiSkillLoader(pi, fakeType());
 
-  assert.match(pi.tool.description, /^Load a directly matching skill or its required Markdown references before starting that work\./);
-  assert.match(pi.tool.description, /`name` alone returns SKILL\.md, its directory, and reference filenames/);
-  assert.match(pi.tool.description, /`reference` accepts one listed filename or a list \(`\.md` optional\), including the parent skill when absent from active context/);
-  assert.match(pi.tool.description, /Requests already satisfied in active context return an already-loaded notice\./);
-  assert.match(pi.tool.description, /Names must be exact; references must be filenames, not paths\./);
+  assert.match(pi.tool.description, /^Use instead of `read` for skill instructions and Markdown references\./);
+  assert.match(pi.tool.description, /Exact `name` alone returns SKILL\.md, its directory and reference filenames/);
+  assert.match(pi.tool.description, /one listed filename or an array \(no paths, `\.md` optional\)/);
+  assert.match(pi.tool.description, /Includes the parent skill if absent from context/);
+  assert.match(pi.tool.description, /already-loaded notice/);
   assert.equal(pi.tool.promptSnippet, "Load matching skills and required references before their work begins");
   assert.equal(pi.tool.promptGuidelines.length, 5);
 });
@@ -257,6 +311,7 @@ test("reference requests include an unloaded parent skill", async (t) => {
 
   const result = await pi.tool.execute("call-1", { name: "prompting", reference: ["evaluation", "revision"] });
   assert.match(text(result), /Loaded skill: prompting/);
+  assert.doesNotMatch(text(result), /For needed references, call load_skill/);
   assert.match(text(result), /Instructions:\n# Prompting/);
   assert.match(text(result), /Loaded reference: prompting\/evaluation\.md/);
   assert.match(text(result), /Loaded reference: prompting\/revision\.md/);
@@ -337,6 +392,64 @@ test("prompt rewrite is idempotent over an already rewritten block", async (t) =
   const second = await configure(pi, skill, `First section.\n\n${first.systemPrompt}`);
   assert.equal((second.systemPrompt.match(/<available_skills>/g) || []).length, 1);
   assert.equal(second.systemPrompt.split("Available skills:").length - 1, 1);
+});
+
+test("Pi 1.10 projects skills per request as the loader deactivates and reactivates", async (t) => {
+  const { registerPuiSkillLoader } = await loadCore();
+  const skill = makeSkill(t);
+  const active = ["read", "load_skill"];
+  const pi = fakePi(active);
+  registerPuiSkillLoader(pi, fakeType());
+  const sections = { project_context: "Retain this" };
+  const result = await pi.handler("before_agent_start")({
+    systemPrompt: "Rendered prompt",
+    systemPromptOptions: { skills: [skill], sections },
+  });
+  assert.equal(result, undefined);
+  assert.deepEqual(sections, { project_context: "Retain this" });
+  const stock = "<skills>Use the read tool <location>demo</location></skills>";
+  const messages = [
+    { role: "system", sections: { ...sections, skills: stock }, toolsAdded: [{ name: "read" }] },
+    { role: "user", content: "Turn" },
+    { role: "system", sections: { skills: null, rules: "New rules" } },
+    { role: "system", sections: { skills: stock }, toolsRemoved: [{ name: "bash" }] },
+  ];
+  const original = structuredClone(messages);
+  for (const enabled of [true, false, true]) {
+    active.splice(1, 1, ...(enabled ? ["load_skill"] : []));
+    const request = await pi.handler("context_with_system")({ messages });
+    assert.deepEqual(messages, original);
+    if (!enabled) {
+      assert.equal(request, undefined);
+      continue;
+    }
+    const projected = request.messages;
+    assert.match(projected[0].sections.skills, /<name>prompting<\/name>/);
+    assert.doesNotMatch(JSON.stringify(projected), /<location>|Use the read tool/);
+    assert.equal(JSON.stringify(projected).match(/<available_skills>/g).length, 1);
+    assert.equal(projected[0].sections.project_context, "Retain this");
+    assert.deepEqual(projected[0].toolsAdded, messages[0].toolsAdded);
+    assert.equal(projected[1], messages[1]);
+    assert.deepEqual(projected[2].sections, { rules: "New rules" });
+    assert.equal(Object.hasOwn(projected[3].sections, "skills"), false);
+    assert.deepEqual(projected[3].toolsRemoved, messages[3].toolsRemoved);
+  }
+});
+
+test("forced Pi prompts retain their skills wrapper without file-reader guidance", async (t) => {
+  const { registerPuiSkillLoader } = await loadCore();
+  const skill = makeSkill(t);
+  const pi = fakePi();
+  registerPuiSkillLoader(pi, fakeType());
+  for (const reader of ["Use bash to load", "Use the read tool to load", "Load"]) {
+    const systemPrompt = `Intro\n\n<skills>\nThe following skills provide specialized instructions for specific tasks.\n${reader} a skill's file when the task matches its description.\n\n<available_skills>old</available_skills>\n</skills>\n\n<cwd>keep</cwd>`;
+    const result = await pi.handler("before_agent_start")({
+      systemPrompt, systemPromptOptions: { skills: [skill], sections: {}, forceSystemPrompt: systemPrompt },
+    });
+    assert.match(result.systemPrompt, /^Intro\n\n<skills>\nAvailable skills:/);
+    assert.match(result.systemPrompt, /<\/available_skills>\n<\/skills>\n\n<cwd>keep<\/cwd>$/);
+    assert.doesNotMatch(result.systemPrompt, /a skill's file/);
+  }
 });
 
 test("prompt rewrite is gated by active loader and model-invocable skills", async (t) => {

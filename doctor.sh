@@ -3,6 +3,9 @@
 set -uo pipefail
 if [ "$#" -gt 0 ]; then echo "Unknown argument: $1" >&2; exit 64; fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+  node "$SCRIPT_DIR/lib/pui-config.js" assert-default-profile || exit 1
+fi
 LIB="$SCRIPT_DIR/lib/pui-config.js"
 STACK="$SCRIPT_DIR/stack.json"
 STACK_READER="$SCRIPT_DIR/lib/pui-stack.js"
@@ -54,11 +57,11 @@ if has_cmd pi-web; then
 else
   status_line "Pi Web version" "FAIL" "not on PATH"
 fi
-# Temporary Pi #8782 runtime backport used by Pi Web.
+# Temporary Pi virtual compaction steering patch used by Pi Web.
 if node "$SCRIPT_DIR/lib/pui-pi-8782-backport.js" verify "$SCRIPT_DIR" "$PIWEB_ROOT" >/dev/null 2>&1; then
-  status_line "Pi #8782 backport" "PASS" "Pi Web runtime $(jget upstream.agentRuntime.version) patched"
+  status_line "Pi virtual compaction steering patch" "PASS" "Pi Web runtime $(jget upstream.agentRuntime.version) patched"
 else
-  status_line "Pi #8782 backport" "FAIL" "missing or drifted"
+  status_line "Pi virtual compaction steering patch" "FAIL" "missing or drifted"
 fi
 # Display-only Responses reasoning-summary compatibility patch.
 PI_STANDALONE_ROOT="$(npm root -g 2>/dev/null)/@earendil-works/pi-coding-agent"
@@ -79,12 +82,12 @@ PUI_REASONING_SUMMARIES="$(expand_path "$(jget configPaths.puiReasoningSummaries
 PUI_SESSION_TITLES="$(expand_path "$(jget configPaths.puiSessionTitles)")"
 PUI_MODEL_POLICY_CONFIG="$(expand_path "$(jget configPaths.puiModelPolicy)")"
 PI_SETTINGS="$(expand_path "$(jget configPaths.piSettings)")"
-PI_WEB_ACCESS="$(expand_path "$(jget configPaths.piWebAccess)")"
+PI_WEB_ACCESS="$(node "$LIB" resolve-web-config-path "$(jget configPaths.piWebAccess)" "$(jget configPaths.piAgentDir)")" || { echo "  web config path resolution failed" >&2; exit 1; }
+MCP_NATIVE="$(expand_path "$(jget configPaths.mcpNative)")"
 MCP_SHARED="$(expand_path "$(jget configPaths.mcpShared)")"
 
 pi list 2>&1 | grep -q pi-subagents && status_line "package: pi-subagents" "PASS" "" || status_line "package: pi-subagents" "FAIL" ""
 pi list 2>&1 | grep -q pi-web-access && status_line "package: pi-web-access" "PASS" "" || status_line "package: pi-web-access" "FAIL" ""
-pi list 2>&1 | grep -q pi-mcp-adapter && status_line "package: pi-mcp-adapter" "PASS" "" || status_line "package: pi-mcp-adapter" "FAIL" ""
 pi list 2>&1 | grep -q pi-goal && status_line "package: pi-goal" "PASS" "" || status_line "package: pi-goal" "FAIL" ""
 pi list 2>&1 | grep -q pi-accounts && status_line "package: pi-accounts" "PASS" "" || status_line "package: pi-accounts" "FAIL" ""
 pi list 2>&1 | grep -q pi-usage && status_line "package: pi-usage" "PASS" "" || status_line "package: pi-usage" "FAIL" ""
@@ -103,17 +106,17 @@ fi
 PI_FFF_FEATURES="$(expand_path "$(jget configPaths.piFffFeatures)")"
 [ -f "$PI_FFF_FEATURES" ] && node -e 'const f=require(process.argv[1]),s=require(process.argv[2]),r=s.fff.retiredFeatures||[];if(!Array.isArray(f.enabledFeatures)||!s.fff.enabledFeatures.every(x=>f.enabledFeatures.includes(x))||r.some(x=>f.enabledFeatures.includes(x)))process.exit(1)' "$PI_FFF_FEATURES" "$STACK" && status_line "fff feature state" "PASS" "startup notices and custom agent tools disabled" || status_line "fff feature state" "WARN" "missing or incomplete"
 
-# pi-goal unlimited-turn configuration + status patch
+# pi-goal continuation limits and legacy patch cleanup
 PI_GOAL="$(expand_path "$(jget configPaths.piGoal)")"
-if [ -f "$PI_GOAL" ]; then
-  node -e 'const g=require(process.argv[1]);process.exit(g.continuationLimits&&g.continuationLimits.automaticTurns===null?0:1)' "$PI_GOAL" 2>/dev/null && status_line "pi-goal unlimited turns" "PASS" "automaticTurns=null" || status_line "pi-goal unlimited turns" "WARN" "automaticTurns not null"
+if node "$LIB" verify-owned-fields "$PI_GOAL" continuationLimits "$(jget goal.continuationLimits)" >/dev/null 2>&1; then
+  status_line "pi-goal continuation limits" "PASS" "matches stack.json"
 else
-  status_line "pi-goal unlimited turns" "WARN" "pi-goal.json missing"
+  status_line "pi-goal continuation limits" "FAIL" "automaticTurns or noProgressTurns missing or incorrect"
 fi
 if node "$SCRIPT_DIR/lib/pui-goal-patch.js" verify >/dev/null 2>&1; then
-  status_line "pi-goal status patch" "PASS" "formatStatus null branch hidden"
+  status_line "pi-goal native behavior" "PASS" "no legacy patch detected"
 else
-  status_line "pi-goal status patch" "WARN" "patch not applied (version drift)"
+  status_line "pi-goal native behavior" "FAIL" "legacy patch remains or package verification failed"
 fi
 
 [ -f "$PI_SETTINGS" ] && node -e 'const s=require(process.argv[1]);const r=["read","bash","edit","write","grep","find","ls"];for(const t of r)if(!Array.isArray(s.defaultTools)||s.defaultTools.indexOf(t)<0)process.exit(1)' "$PI_SETTINGS" && status_line "default tool set" "PASS" "" || status_line "default tool set" "WARN" "missing"
@@ -121,11 +124,11 @@ for spec in $(node -e 'const s=require(process.argv[1]);for(const p of s.piPacka
   node -e 'const s=require(process.argv[1]);process.exit(Array.isArray(s.packages)&&s.packages.includes(process.argv[2])?0:1)' "$PI_SETTINGS" "$spec" 2>/dev/null && status_line "managed pin: $spec" "PASS" "" || status_line "managed pin: $spec" "FAIL" ""
 done
 [ -f "$PI_WEB_ACCESS" ] && node -e 'const w=require(process.argv[1]);if(w.searchRouting.providers.indexOf("duckduckgo")<0||w.fetchRouting.allowRemoteHostedProviders!==false)process.exit(1)' "$PI_WEB_ACCESS" && status_line "web routing" "PASS" "duckduckgo+http" || status_line "web routing" "WARN" "missing"
-[ -f "$MCP_SHARED" ] && node -e 'const m=require(process.argv[1]),s=require(process.argv[2]);const p=m.mcpServers&&m.mcpServers.playwright;process.exit(p&&JSON.stringify(p.args)===JSON.stringify(s.mcp.args)&&JSON.stringify(p.directTools)===JSON.stringify(s.mcp.directTools)&&m.settings?.disableProxyTool!==true?0:1)' "$MCP_SHARED" "$STACK" && status_line "Playwright MCP" "PASS" "exact version; 6 direct tools; proxy preserved" || status_line "Playwright MCP" "FAIL" "missing, mismatched, or proxy disabled"
-if [ -f "$MCP_SHARED" ]; then
-  node -e 'const m=require(process.argv[1]),s=require(process.argv[2]);process.exit(m.settings&&m.settings.mcpFooterStatus===s.mcp.footerStatus?0:1)' "$MCP_SHARED" "$STACK" 2>/dev/null && status_line "MCP footer status" "PASS" "matches stack.json" || status_line "MCP footer status" "FAIL" "missing or does not match stack.json (expected $(jget mcp.footerStatus))"
+if MCP_ERR="$(node "$LIB" verify-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" 2>&1)"; then
+  status_line "Playwright MCP" "PASS" "native; 6 direct tools; others deferred"
 else
-  status_line "MCP footer status" "FAIL" "mcp.json missing (expected $(jget mcp.footerStatus))"
+  MCP_REASON="$(printf '%s' "$MCP_ERR" | tr '\r\n' '  ' | sed 's/^[[:space:]]*MCP:[[:space:]]*//; s/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//')"
+  status_line "Playwright MCP" "FAIL" "${MCP_REASON:-missing or mismatched native configuration, or adapter conflict}"
 fi
 
 # pi-background-tasks guidance, runtime isolation, idle activity, PTY guard, and native binding

@@ -7,6 +7,14 @@ const { pathToFileURL } = require("node:url");
 const repoRoot = path.resolve(__dirname, "..");
 const coreUrl = pathToFileURL(path.join(repoRoot, "extensions", "pui-model-catalog", "core.ts")).href;
 
+function fallbackType() {
+  return {
+    Object: (properties, options = {}) => ({ type: "object", properties, ...options }),
+    String: (options = {}) => ({ type: "string", ...options }),
+    Optional: (schema) => schema,
+  };
+}
+
 async function loadCore() {
   return import(`${coreUrl}?test=${Date.now()}-${Math.random()}`);
 }
@@ -47,7 +55,7 @@ test("entrypoint imports TypeBox from Pi's shipped package", () => {
 test("registers model_list with precise discovery guidance", async () => {
   const { registerPuiModelCatalog } = await loadCore();
   const pi = fakePi();
-  registerPuiModelCatalog(pi);
+  registerPuiModelCatalog(pi, { Type: fallbackType() });
   assert.deepEqual([...pi.tools.keys()], ["model_list"]);
   const tool = pi.tools.get("model_list");
   assert.match(tool.description, /currently available/i);
@@ -60,7 +68,7 @@ test("registers model_list with precise discovery guidance", async () => {
 test("groups sorted available models and reports complete selection metadata", async () => {
   const { registerPuiModelCatalog } = await loadCore();
   const pi = fakePi();
-  registerPuiModelCatalog(pi);
+  registerPuiModelCatalog(pi, { Type: fallbackType() });
   const models = [
     model(),
     model({ provider: "anthropic", id: "claude-sonnet-5", name: "Claude Sonnet 5", api: "anthropic-messages", reasoning: false, input: ["text"], contextWindow: 200000, maxTokens: 64000, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, thinkingLevelMap: undefined }),
@@ -95,7 +103,7 @@ test("groups sorted available models and reports complete selection metadata", a
 test("optional fuzzy query matches provider, id, full id, and display name tokens", async () => {
   const { registerPuiModelCatalog } = await loadCore();
   const pi = fakePi();
-  registerPuiModelCatalog(pi);
+  registerPuiModelCatalog(pi, { Type: fallbackType() });
   const models = [model(), model({ provider: "anthropic", id: "claude-sonnet-5", name: "Claude Sonnet 5" })];
   const ctx = { modelRegistry: { getAvailable: () => models, getProviderDisplayName: (provider) => provider } };
   const tool = pi.tools.get("model_list");
@@ -112,7 +120,7 @@ test("optional fuzzy query matches provider, id, full id, and display name token
 test("fuzzy output preserves the global resolver rank across provider groups", async () => {
   const { registerPuiModelCatalog } = await loadCore();
   const pi = fakePi();
-  registerPuiModelCatalog(pi);
+  registerPuiModelCatalog(pi, { Type: fallbackType() });
   const models = [
     model({ provider: "a", id: "gpt-x" }),
     model({ provider: "b", id: "gpt-xx" }),
@@ -133,7 +141,7 @@ test("fuzzy output preserves the global resolver rank across provider groups", a
 test("rejects an empty padded query rather than silently listing everything", async () => {
   const { registerPuiModelCatalog } = await loadCore();
   const pi = fakePi();
-  registerPuiModelCatalog(pi);
+  registerPuiModelCatalog(pi, { Type: fallbackType() });
   const ctx = { modelRegistry: { getAvailable: () => [], getProviderDisplayName: (provider) => provider } };
   await assert.rejects(() => pi.tools.get("model_list").execute("call", { query: "   " }, undefined, undefined, ctx), /query/i);
 });

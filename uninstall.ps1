@@ -13,6 +13,10 @@ param([switch]$Full)
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ($env:PI_CODING_AGENT_DIR) {
+  & node (Join-Path $ScriptDir "lib\pui-config.js") assert-default-profile
+  if (-not $?) { exit 1 }
+}
 $Stack = Get-Content (Join-Path $ScriptDir "stack.json") -Raw | ConvertFrom-Json
 $Lib = Join-Path $ScriptDir "lib\pui-config.js"
 
@@ -28,6 +32,28 @@ $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";"
 function Expand-Path($p) { if ($p -match '^~') { return (Join-Path $env:USERPROFILE ($p -replace '^~[\\/]?','')) }; return $p }
 
 Write-Host "=== PUI uninstall (Windows) ===" -ForegroundColor Cyan
+
+$mcpNative = Expand-Path $Stack.configPaths.mcpNative
+& node $Lib "assert-safe-mcp-backup" $mcpNative | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Unsafe native MCP config" }
+if (Test-Path -LiteralPath $mcpNative) {
+  & node $Lib "validate" $mcpNative | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Invalid native MCP config" }
+}
+
+# Full removal invokes pi remove, which rewrites the agent settings.
+if ($Full) {
+  $settingsFile = Expand-Path $Stack.configPaths.piSettings
+  & node $Lib "assert-safe-mcp-backup" $settingsFile | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Unsafe Pi settings" }
+  & node $Lib "backup" $settingsFile | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Pi settings backup failed" }
+  & node -e '
+    const r = require(process.argv[1]).readJsonSafe(process.argv[2]);
+    if (!r.ok || (r.value.packages !== undefined && !Array.isArray(r.value.packages))) process.exit(1);
+  ' $Lib $settingsFile
+  if ($LASTEXITCODE -ne 0) { throw "Invalid Pi settings or packages list" }
+}
 
 # 1. remove Pi Web autostart created by PUI (Startup folder launcher). Compare
 # complete canonical content so drifted/user-modified files are preserved.
@@ -75,28 +101,11 @@ if ($piWebProcesses) { Start-Sleep -Milliseconds 500 }
 Write-Host "  PWA browser app: remove manually from the browser's app/shortcut settings if installed." -ForegroundColor Yellow
 
 # 3. remove PUI-created Playwright MCP entry (only if it still matches PUI-managed shape)
-$mcpShared = Expand-Path $Stack.configPaths.mcpShared
-if (Test-Path $mcpShared) {
-  $mcp = Get-Content $mcpShared -Raw | ConvertFrom-Json
-  $pw = $mcp.mcpServers.playwright
-  if ($pw) {
-    # structural ownership check: exact command, args, lifecycle, and direct tools against
-    # the PUI-managed definition; anything else is user-owned and preserved.
-    $puiArgs = ConvertTo-Json -InputObject @($Stack.mcp.args) -Compress
-    $exArgs = "null"
-    if ($pw.args) { $exArgs = ConvertTo-Json -InputObject @($pw.args) -Compress }
-    $puiDirectTools = ConvertTo-Json -InputObject @($Stack.mcp.directTools) -Compress
-    $exDirectTools = ConvertTo-Json -InputObject @($pw.directTools) -Compress
-    $pkgMatch = ($pw.command -eq [string]$Stack.mcp.command) -and ($exArgs -eq $puiArgs) -and ($pw.lifecycle -eq [string]$Stack.mcp.lifecycle) -and ($exDirectTools -eq $puiDirectTools)
-    if ($pkgMatch) {
-      Write-Host "  removing PUI-managed 'playwright' MCP entry from $mcpShared"
-      & node $Lib "backup" $mcpShared | Out-Null
-      if ($LASTEXITCODE -ne 0) { Write-Host "  MCP config backup failed; uninstall aborted" -ForegroundColor Red; exit 1 }
-      & node $Lib "remove-server" $mcpShared "playwright" | Out-Null
-    } else {
-      Write-Host "  'playwright' MCP entry differs from PUI-managed shape; preserving (user-owned)." -ForegroundColor Yellow
-    }
-  }
+if (Test-Path -LiteralPath $mcpNative) {
+  $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+  try { & node $Lib "remove-server" $mcpNative $Stack.mcp.serverName | Out-Null; $mcpExit = $LASTEXITCODE }
+  finally { $ErrorActionPreference = $prev }
+  if ($mcpExit -eq 2) { Write-Host "  Playwright edited, preserving." } elseif ($mcpExit -ne 0) { throw "MCP removal failed" }
 }
 
 $askUserConfigs = @(& node $Lib "config-candidate-paths" ([string]$Stack.configPaths.askUserQuestion) ([string]$Stack.askUserQuestion.configRelativePath) 2>&1)
@@ -139,7 +148,7 @@ try {
     $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
     try { & node $backportScript remove $piWebRoot 2>&1 | Out-Null; $backportRemoveExit = $LASTEXITCODE }
     finally { $ErrorActionPreference = $prev }
-    if ($backportRemoveExit -ne 0) { Write-Host "  Pi #8782 backport differs from its owned shape; preserving." -ForegroundColor Yellow }
+    if ($backportRemoveExit -ne 0) { Write-Host "  Pi virtual compaction steering patch differs from its owned shape; preserving." -ForegroundColor Yellow }
     & node (Join-Path $ScriptDir "lib\pui-web-integration.js") remove $ScriptDir $piWebRoot | Out-Null
     if ($LASTEXITCODE -ne 0) { Write-Host "  PUI update integration differs from its owned shape; preserving." -ForegroundColor Yellow }
     Get-ChildItem $piWebRoot -Recurse -Filter "*.pui-created" -File -ErrorAction SilentlyContinue | ForEach-Object {
@@ -157,6 +166,8 @@ try {
   }
 } catch { Write-Host "  icon/branding restore skipped: $_" -ForegroundColor Yellow }
 
+& node (Join-Path $ScriptDir "lib\pui-goal-patch.js") remove | Out-Null
+if ($LASTEXITCODE -eq 2) { Write-Host "  pi-goal legacy cleanup could not verify ownership, preserving files." -ForegroundColor Yellow } elseif ($LASTEXITCODE -ne 0) { throw "pi-goal restoration failed" }
 $backgroundPatch = Join-Path $ScriptDir "lib\pui-background-tasks-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $backgroundPatch remove 2>&1 | Out-Null; $backgroundRemoveExit = $LASTEXITCODE }
@@ -190,14 +201,21 @@ Write-Host "  Preserved: PUI model-policy configuration (user policy is never re
 if ($Full) {
   Write-Host "  -Full: removing PUI-selected Pi packages..."
   $managedPackages = @($Stack.piPackages) + @($Stack.retiredPiPackages) | Select-Object -Unique
+  $configured = if (Test-Path -LiteralPath $settingsFile) { (Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json).packages } else { @() }
   foreach ($spec in $managedPackages) {
     $removeSpec = $spec -replace '@\d+\.\d+\.\d+$',''
+    # After migration, any adapter registration belongs to the user.
+    if ($removeSpec -eq "npm:pi-mcp-adapter") { continue }
+    if (-not ($configured | Where-Object { $_ -is [string] -and ($_ -ceq $removeSpec -or $_.StartsWith("$removeSpec@")) })) { continue }
     Write-Host "    pi remove $removeSpec"
-    try { & pi remove $removeSpec 2>&1 | ForEach-Object { Write-Host "      $_" } } catch { Write-Host "      remove failed: $_" -ForegroundColor Yellow }
+    & pi remove $removeSpec | ForEach-Object { Write-Host "      $_" }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to remove $removeSpec" }
   }
   Write-Host "  -Full: uninstalling pi-web and pi (npm globals)..."
-  & npm uninstall -g "@agegr/pi-web" 2>&1 | Out-Null
-  & npm uninstall -g "@earendil-works/pi-coding-agent" 2>&1 | Out-Null
+  & npm uninstall -g "@agegr/pi-web" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Failed to remove Pi Web" }
+  & npm uninstall -g "@earendil-works/pi-coding-agent" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Failed to remove Pi" }
 } else {
   Write-Host "  Pi packages, pi-web, and pi are left installed (use -Full to remove them too)." -ForegroundColor DarkGray
 }

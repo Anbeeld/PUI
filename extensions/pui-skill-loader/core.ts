@@ -1,20 +1,21 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
 
 export const MAX_OUTPUT_BYTES = 50 * 1024;
 export const MAX_OUTPUT_LINES = 2000;
 
 export const PROMPT_GUIDELINES = [
-  "At the start of each task and at every material task or phase change, call `load_skill` for every directly matching skill, including each matching part of a mixed task. Skill descriptions are routing metadata for this selection.",
-  "If a skill match is unclear, inspect only enough of the work to decide whether to call `load_skill`.",
-  "After `load_skill` returns a skill, follow its instructions and load any required references before starting that work.",
-  "Do not call `load_skill` for skills merely adjacent to the work or for content already in context.",
-  "For skill references, pass `reference` to `load_skill` as one listed filename or a list (`.md` optional). Resolve other relative paths from the returned skill directory.",
+  "At task start and each material task or phase change, select every skill whose description directly matches any part of the work. Skip adjacent skills. Inspect only enough to resolve unclear matches.",
+  "Use `load_skill` instead of `read` or shell commands for SKILL.md and listed references, including repository skills.",
+  "Before starting the work, follow each matching skill and load its required references. Batch filenames in one `reference` array per skill when they fit.",
+  "Reuse skill and reference content already in context. Do not fetch it again through any tool unless fresh disk contents are needed for editing or verification.",
+  "Use file tools for those fresh reads or unsupported assets. Resolve relative paths from the skill directory.",
 ];
 
 const CATALOG_HEADING = "Available skills:";
 
-export const TOOL_DESCRIPTION = "Load a directly matching skill or its required Markdown references before starting that work. `name` alone returns SKILL.md, its directory, and reference filenames. `reference` accepts one listed filename or a list (`.md` optional), including the parent skill when absent from active context. Requests already satisfied in active context return an already-loaded notice. Names must be exact; references must be filenames, not paths.";
+export const TOOL_DESCRIPTION = "Use instead of `read` for skill instructions and Markdown references. Exact `name` alone returns SKILL.md, its directory and reference filenames. Pass `reference` as one listed filename or an array (no paths, `.md` optional). Includes the parent skill if absent from context. Repeated requests return an already-loaded notice.";
 
 interface Skill {
   name: string;
@@ -47,6 +48,31 @@ interface ExtensionApi {
   on(name: string, handler: (event: any, context: any) => unknown): void;
   registerTool(tool: any): void;
   getActiveTools(): string[];
+  getAllTools(): { name: string; description: string }[];
+}
+
+// pi-fff 0.1.14 replaces Pi's tool definitions. Restore the stock prompt
+// contributions without replacing the tools or other extensions' guidance.
+const FFF_GREP_RULES = new Set([
+  "Prefer simple literal patterns over complex regex when possible.",
+  "Use path/glob/constraints to narrow scope before trying another grep.",
+  "Use outputMode=files_with_matches when content output is too noisy.",
+  "After one or two good greps, read the best matching file.",
+]);
+
+function restoreFileToolGuidance(pi: ExtensionApi, options: {
+  toolSnippets: Record<string, string>;
+  toolGuidelines: Record<string, string[]>;
+}): void {
+  const { toolSnippets, toolGuidelines } = options;
+  if (!toolSnippets.read && pi.getAllTools().some(tool =>
+    tool.name === "read" && tool.description.endsWith("Accepts approximate file paths and resolves them with fff before reading."))) {
+    toolSnippets.read = "Read file contents";
+    toolGuidelines.read ??= ["Use read to examine files instead of cat or sed."];
+  }
+  if (toolSnippets.grep === "Search file contents (FFF-backed) with optional path/glob scope." && toolGuidelines.grep) {
+    toolGuidelines.grep = toolGuidelines.grep.filter(rule => !FFF_GREP_RULES.has(rule));
+  }
 }
 
 function escapeXml(value: string): string {
@@ -105,6 +131,16 @@ function replaceSkillPrompt(prompt: string, skills: Skill[]): string {
   const opening = prompt.indexOf("<available_skills>");
   const closing = opening < 0 ? -1 : prompt.indexOf("</available_skills>", opening);
   if (closing >= 0) {
+    const wrapper = "<skills>\n";
+    const section = prompt.lastIndexOf(wrapper, opening);
+    if (section >= 0) {
+      const start = section + wrapper.length;
+      const introduction = prompt.slice(start, opening);
+      if (introduction.startsWith("The following skills provide specialized instructions for specific tasks.") ||
+          introduction.trim() === CATALOG_HEADING) {
+        return prompt.slice(0, start) + replacement.trim() + prompt.slice(closing + "</available_skills>".length);
+      }
+    }
     const heading = prompt.lastIndexOf(`\n\n${CATALOG_HEADING}`, opening);
     const headingEnd = heading < 0 ? -1 : heading + 2 + CATALOG_HEADING.length;
     const guidance = prompt.lastIndexOf("\nUse the read tool to load a skill's file", opening);
@@ -148,10 +184,12 @@ function skillOutput(skill: Skill, references: string[]): string {
   return `Loaded skill: ${skill.name}\nSkill directory: ${skill.baseDir}\n\nInstructions:\n${instructions}${suffix}`;
 }
 
+function outputFits(content: string): boolean {
+  return Buffer.byteLength(content, "utf8") <= MAX_OUTPUT_BYTES && content.split("\n").length <= MAX_OUTPUT_LINES;
+}
+
 function assertOutputFits(content: string, label: string): void {
-  const bytes = Buffer.byteLength(content, "utf8");
-  const lines = content.split("\n").length;
-  if (bytes > MAX_OUTPUT_BYTES || lines > MAX_OUTPUT_LINES) {
+  if (!outputFits(content)) {
     throw new Error(`${label} exceeds the load_skill output limit (${MAX_OUTPUT_BYTES} bytes or ${MAX_OUTPUT_LINES} lines). No partial content was loaded.`);
   }
 }
@@ -186,10 +224,36 @@ export function registerPuiSkillLoader(pi: ExtensionApi, Type: TypeApi): void {
       ? visibleSkills(event.systemPromptOptions.skills as Skill[])
       : [];
     skills = new Map(discovered.map((skill) => [skill.name, skill]));
+    const options = event.systemPromptOptions;
+    // Pi carries section overrides forward across turns even when active tools change.
+    // Leave structured prompts intact and project the catalog at request time instead.
+    if (options?.sections && options.forceSystemPrompt === undefined) {
+      if (options.toolSnippets && options.toolGuidelines) restoreFileToolGuidance(pi, options);
+      return;
+    }
     if (!pi.getActiveTools().includes("load_skill") || discovered.length === 0) {
       return { systemPrompt: event.systemPrompt };
     }
     return { systemPrompt: replaceSkillPrompt(event.systemPrompt, discovered) };
+  });
+
+  pi.on("context_with_system", (event: ContextWithSystemEvent) => {
+    if (!skills.size || !pi.getActiveTools().includes("load_skill")) return;
+    const head = event.messages[0];
+    if (head?.role !== "system" || !head.sections) return;
+    const catalog = `<skills>\n${formatPuiSkills([...skills.values()]).trim()}\n</skills>`;
+    // Keep the original transcript for requests without load_skill. Suppress later
+    // skills deltas on this request only, preserving tool declarations and other rules.
+    return {
+      messages: event.messages.map((message, index) => {
+        if (message.role !== "system" || !message.sections) return message;
+        if (index === 0) return { ...message, sections: { ...message.sections, skills: catalog } };
+        if (!Object.hasOwn(message.sections, "skills")) return message;
+        const sections = { ...message.sections };
+        delete sections.skills;
+        return { ...message, sections };
+      }),
+    };
   });
 
   pi.on("context", (event: any) => {
@@ -216,10 +280,20 @@ export function registerPuiSkillLoader(pi: ExtensionApi, Type: TypeApi): void {
       ], { description: "One or more listed reference filenames for that skill." })),
     }, { additionalProperties: false }),
     executionMode: "sequential",
-    async execute(_toolCallId: string, params: { name: string; reference?: string | string[] }) {
+    async execute(
+      _toolCallId: string,
+      params: { name: string; reference?: string | string[] },
+      _signal?: unknown,
+      _onUpdate?: unknown,
+      ctx?: { model?: { provider: string; id: string } },
+    ) {
+      const modelPolicy = (globalThis as Record<symbol, { isSkillProhibited?: (model: unknown, name: string) => boolean } | undefined>)[Symbol.for("pui.model-policy.v1")];
+      const prohibited = (name: string) => Boolean(ctx?.model && modelPolicy?.isSkillProhibited?.(ctx.model, name));
       const skill = skills.get(params.name);
-      if (!skill) {
-        const available = [...skills.keys()].sort((a, b) => a.localeCompare(b, "en"));
+      if (!skill || prohibited(skill.name)) {
+        const available = [...skills.keys()]
+          .filter((name) => !prohibited(name))
+          .sort((a, b) => a.localeCompare(b, "en"));
         throw new Error(`Skill "${params.name}" is unavailable. Available skills: ${available.join(", ") || "none"}.`);
       }
 
@@ -231,8 +305,10 @@ export function registerPuiSkillLoader(pi: ExtensionApi, Type: TypeApi): void {
           });
         }
         const references = referenceNames(skill);
-        const output = skillOutput(skill, references);
-        assertOutputFits(output, `Skill "${skill.name}"`);
+        const body = skillOutput(skill, references);
+        const hint = "\nReuse SKILL.md above. For needed references, call load_skill with the same name and a reference array of filenames.";
+        assertOutputFits(body, `Skill "${skill.name}"`);
+        const output = references.length && outputFits(body + hint) ? body + hint : body;
         loadedContent.add(key);
         return textResult(output, {
           puiSkillLoader: 1, kind: "skill", skill: skill.name, baseDir: skill.baseDir, containsContent: true,

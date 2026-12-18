@@ -6,7 +6,9 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
-const { applyIntegration, removeIntegration, verifyIntegration } = require("../lib/pui-web-integration.js");
+const { applyIcons } = require("../lib/pui-icons.js");
+const { applyBranding } = require("../lib/pui-branding.js");
+const { finalizeIntegration, applyIntegration, removeIntegration, verifyIntegration } = require("../lib/pui-web-integration.js");
 const sessionCommunicationPatch = require("../lib/pui-session-communication-patch.js");
 
 const repoRoot = path.resolve(__dirname, "..");
@@ -30,11 +32,30 @@ try {
   if (piWebPackage.dependencies?.[stack.upstream.agentRuntime.npm] !== stack.upstream.agentRuntime.version) {
     throw new Error(`Pi Web does not pin ${stack.upstream.agentRuntime.npm}@${stack.upstream.agentRuntime.version}`);
   }
+  const read = (file) => fs.readFileSync(path.join(piWebRoot, file), "utf8");
+  const icons = path.join(repoRoot, "assets", "icons");
+  assert.ok(applyIcons(icons, piWebRoot) > 0);
+  assert.equal(applyIcons(icons, piWebRoot), 0);
+  assert.ok(applyBranding(piWebRoot) > 0);
+  const layout = read(".next/server/chunks/5083.js");
+  assert.ok(layout.includes('applicationName:"PUI"') && layout.includes('icon-32.png?v=2'));
+  const manifest = read(".next/server/app/manifest.webmanifest/route.js");
+  assert.ok(manifest.includes('PI_WEB_APP_NAME?.trim()||"PUI"') && manifest.includes("maskable-512.png?v=2"));
+  const app = ".next/static/chunks/app";
+  const page = fs.readdirSync(path.join(piWebRoot, app)).find(name => /^page-.*\.js$/.test(name));
+  for (const file of [app + "/" + page, ".next/server/app/page.js"]) {
+    const content = read(file);
+    assert.ok(content.includes('if("load_skill"===') && content.includes('??"0.0.0"}`:"PUI")'), file);
+    assert.equal(spawnSync(process.execPath, ["--check", path.join(piWebRoot, file)]).status, 0);
+  }
+  const css = fs.readdirSync(path.join(piWebRoot, ".next/static/css")).map(file => read(".next/static/css/" + file)).join("");
+  assert.ok(css.includes(".extension-widget-triggers{flex:none") && css.includes(".extension-widget-trigger:last-child{border-right:0}"));
+  applyIntegration({ repoRoot, piWebRoot });
   const sessionPatch = sessionCommunicationPatch.apply(repoRoot, piWebRoot);
   if (!sessionPatch.ok) throw new Error(`session communication patch failed: ${sessionPatch.reason}`);
   const sessionVerification = sessionCommunicationPatch.verify(repoRoot, piWebRoot);
   if (!sessionVerification.ok) throw new Error(`session communication verification failed: ${sessionVerification.reason}`);
-  applyIntegration({ repoRoot, piWebRoot });
+  finalizeIntegration({ repoRoot, piWebRoot });
   const verification = verifyIntegration({ repoRoot, piWebRoot });
   if (!verification.ok) throw new Error(`integration verification failed: ${verification.reason}`);
   const route = path.join(piWebRoot, ".next", "server", "app", "api", "app-update", "route.js");
@@ -43,6 +64,52 @@ try {
   const sessionChunk = path.join(piWebRoot, ".next", "server", "chunks", "6429.js");
   const sessionSyntax = spawnSync(process.execPath, ["--check", sessionChunk], { encoding: "utf8" });
   if (sessionSyntax.status !== 0) throw new Error(sessionSyntax.stderr || "patched session chunk syntax check failed");
+  // Execute the real RPC webpack module with a synthetic session manager.
+  // No Pi profiles, credentials, network or Next server are needed.
+  const probe = spawnSync(process.execPath, ["-e", `
+    const assert = require("node:assert/strict");
+    const modules = require("./.next/server/chunks/6429.js").modules;
+    const stubs = {
+      75430: {SessionManager:{listAll:async()=>[{id:"x",cwd:process.cwd(),created:new Date(),modified:new Date()}]}},
+      55511: require("node:crypto"), 29021: require("node:fs"),
+      58864: {dD:require("node:path").resolve}, 12568: {su:()=>({})}, 40402: {mD:()=>{}},
+    };
+    const load = id => stubs[id] || {};
+    load.d = () => {};
+    load.a = (_, init) => init(deps => deps, error => {if (error) throw error});
+    globalThis.__piSessions = new Map();
+    (async () => {
+      modules[56429]({}, {}, load);
+      const broker = globalThis[Symbol.for("pui.session-broker.v1")];
+      assert.equal(broker.version, 1);
+      const { projects } = await broker.list();
+      assert.equal(Object.values(projects)[0][0].id, "x");
+      // Exercise the published command router and the actual preparation block.
+      let Ai;
+      require("./.next/server/chunks/4698.js").modules[44088]({}, {}, {d: (_, defs) => { Ai = defs.Ai(); }});
+      const source = require("node:fs").readFileSync("./.next/server/chunks/6429.js", "utf8");
+      const start = source.indexOf("let r=this.mcpHost&&!this.inner.isStreaming?");
+      const end = source.indexOf("j||(this.lastRunAborted=!1)", start);
+      assert.ok(start >= 0 && end > start);
+      const prepare = new (async function(){}).constructor("a", "E", source.slice(start, end));
+      for (const [message, expected] of [["hello", true], ["/goal task", true], ["/goal resume", true],
+        ["/goal edit revised", true], ["/goal status", undefined], ["/other", undefined]]) {
+        let waited;
+        const session = {
+          inner: {isStreaming:false},
+          extensionCommandCandidates: () => [{name:"goal"}, {name:"other"}],
+          mcpHost: {prepareForPrompt: async (_, options) => { waited = options.wait; }},
+        };
+        await prepare.call(session, {message}, {Ai});
+        assert.equal(waited, expected, message);
+        assert.equal(session.mcpPromptWait == null, true);
+      }
+    })().catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });
+  `], { cwd: piWebRoot, encoding: "utf8" });
+  if (probe.status !== 0) throw new Error(probe.stderr || "broker binding failed");
   // Run the exact npm launcher with isolated provider/Next fixtures. This proves
   // refresh ordering without credentials, live network calls, or stopping PUI.
   const launcher = path.join(piWebRoot, "bin", "pi-web.js");

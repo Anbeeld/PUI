@@ -4,6 +4,9 @@
 # and unrelated Pi configuration. Leaves Pi and Pi Web installed unless --full is given.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+  node "$SCRIPT_DIR/lib/pui-config.js" assert-default-profile || exit 1
+fi
 LIB="$SCRIPT_DIR/lib/pui-config.js"
 STACK="$SCRIPT_DIR/stack.json"
 STACK_READER="$SCRIPT_DIR/lib/pui-stack.js"
@@ -21,6 +24,24 @@ case "$OS_TYPE" in
 esac
 
 echo "=== PUI uninstall ($OS_NAME) ==="
+
+MCP_NATIVE="$(expand_path "$(jget configPaths.mcpNative)")"
+node "$LIB" assert-safe-mcp-backup "$MCP_NATIVE" >/dev/null || exit 1
+if [ -f "$MCP_NATIVE" ]; then
+  node "$LIB" validate "$MCP_NATIVE" >/dev/null || { echo "Invalid native MCP config" >&2; exit 1; }
+fi
+
+# Full removal invokes pi remove, which rewrites the agent settings.
+if [ "$FULL" -eq 1 ]; then
+  settings_path="$(jget configPaths.piSettings)"
+  settings_file="$(expand_path "$settings_path")"
+  node "$LIB" assert-safe-mcp-backup "$settings_file" >/dev/null || exit 1
+  node "$LIB" backup "$settings_file" >/dev/null || { echo "Pi settings backup failed" >&2; exit 1; }
+  node -e '
+    const r = require(process.argv[1]).readJsonSafe(process.argv[2]);
+    if (!r.ok || (r.value.packages !== undefined && !Array.isArray(r.value.packages))) process.exit(1);
+  ' "$LIB" "$settings_file" || { echo "Invalid Pi settings or packages list" >&2; exit 1; }
+fi
 
 # 1. remove PUI-created autostart — OS-specific. Compare the complete canonical
 # shape first: a same-named file with user edits is preserved.
@@ -94,22 +115,11 @@ fi
 
 echo "  PWA browser app: remove manually from browser settings if installed."
 
-MCP_SHARED="$(expand_path "$(jget configPaths.mcpShared)")"
-if [ -f "$MCP_SHARED" ]; then
-  # Exact-shape ownership check: command, args, lifecycle, and direct tools must equal the
-  # PUI-managed definition; anything else is user-owned and preserved.
-  if node -e '
-const s=require(process.argv[1]);
-const m=require(process.argv[2]);
-const p=m.mcpServers&&m.mcpServers.playwright;
-const ok=p&&p.command===s.mcp.command&&JSON.stringify(p.args||null)===JSON.stringify(s.mcp.args)&&p.lifecycle===s.mcp.lifecycle&&JSON.stringify(p.directTools||null)===JSON.stringify(s.mcp.directTools);
-process.exit(ok?0:1)' "$STACK" "$MCP_SHARED" 2>/dev/null; then
-    echo "  removing PUI-managed 'playwright' MCP entry from $MCP_SHARED"
-    node "$LIB" backup "$MCP_SHARED" >/dev/null || { echo "  MCP config backup failed; uninstall aborted" >&2; exit 1; }
-    node "$LIB" remove-server "$MCP_SHARED" playwright >/dev/null
-  else
-    echo "  'playwright' MCP entry differs from PUI-managed shape; preserving (user-owned)."
-  fi
+if [ -f "$MCP_NATIVE" ]; then
+  node "$LIB" remove-server "$MCP_NATIVE" "$(jget mcp.serverName)" >/dev/null || {
+    [ "$?" -eq 2 ] || { echo "  MCP removal failed" >&2; exit 1; }
+    echo "  Playwright edited, preserving."
+  }
 fi
 
 ASK_GUIDANCE="$(node -e 'const s=require(process.argv[1]);process.stdout.write(JSON.stringify(s.askUserQuestion.guidance))' "$STACK")"
@@ -136,7 +146,7 @@ if command -v npm >/dev/null 2>&1; then
   node "$SCRIPT_DIR/lib/pui-session-communication-patch.js" remove "$PIWEB_ROOT" >/dev/null || echo "  session communication broker patch differs from its owned shape; preserving."
   node "$SCRIPT_DIR/lib/pui-reasoning-summary-patch.js" remove "$PIWEB_ROOT" "$PI_STANDALONE_ROOT" "$SCRIPT_DIR" >/dev/null || echo "  reasoning-summary patch differs from its owned shape; preserving."
   if [ -d "$PIWEB_ROOT" ]; then
-    node "$SCRIPT_DIR/lib/pui-pi-8782-backport.js" remove "$PIWEB_ROOT" >/dev/null || echo "  Pi #8782 backport differs from its owned shape; preserving."
+    node "$SCRIPT_DIR/lib/pui-pi-8782-backport.js" remove "$PIWEB_ROOT" >/dev/null || echo "  Pi virtual compaction steering patch differs from its owned shape; preserving."
     node "$SCRIPT_DIR/lib/pui-web-integration.js" remove "$SCRIPT_DIR" "$PIWEB_ROOT" >/dev/null || echo "  PUI update integration differs from its owned shape; preserving."
     find "$PIWEB_ROOT" -name "*.pui-created" -type f | while read -r marker; do
       created="${marker%.pui-created}"
@@ -151,6 +161,10 @@ if command -v npm >/dev/null 2>&1; then
     done
   fi
 fi
+node "$SCRIPT_DIR/lib/pui-goal-patch.js" remove >/dev/null || {
+  [ "$?" -eq 2 ] || { echo "  pi-goal restoration failed" >&2; exit 1; }
+  echo "  pi-goal legacy cleanup could not verify ownership, preserving files."
+}
 if node "$SCRIPT_DIR/lib/pui-background-tasks-patch.js" remove >/dev/null 2>&1; then
   echo "  removed the PUI-owned pi-background-tasks compatibility patch when present"
 else
@@ -171,9 +185,18 @@ node "$SCRIPT_DIR/lib/pui-model-policy-extension.js" remove "$SCRIPT_DIR" >/dev/
 
 if [ "$FULL" -eq 1 ]; then
   echo "  --full: removing PUI-selected Pi packages..."
-  for spec in $(node -e 'const s=require(process.argv[1]);for(const p of new Set([...s.piPackages,...(s.retiredPiPackages||[])]))console.log(p.replace(/@\d+\.\d+\.\d+$/,""))' "$STACK"); do
+  configured="$(node -e '
+    const s = require(process.argv[1]), file = process.argv[2];
+    const packages = require("node:fs").existsSync(file) ? require(file).packages || [] : [];
+    for (const spec of new Set([...s.piPackages, ...(s.retiredPiPackages || [])])) {
+      const name = spec.replace(/@\d+\.\d+\.\d+$/, "");
+      // After migration, any adapter registration belongs to the user.
+      if (name === "npm:pi-mcp-adapter") continue;
+      if (packages.some(p => typeof p === "string" && (p === name || p.startsWith(name + "@")))) console.log(name);
+    }' "$STACK" "$settings_file")"
+  for spec in $configured; do
     echo "    pi remove $spec"
-    pi remove "$spec" 2>&1 | sed 's/^/      /' || true
+    pi remove "$spec" 2>&1 | sed 's/^/      /'
   done
   echo "  --full: uninstalling pi-web and pi (npm globals)..."
   npm uninstall -g "@agegr/pi-web" >/dev/null

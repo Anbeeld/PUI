@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.4.0
+
+- Pi Web now waits for MCP preparation before starting, editing or resuming a goal. This reduces mid-session tool changes that can invalidate the prompt cache.
+
+- Updated `load_skill` guidance to batch needed references and reuse loaded content across tools. Fresh file reads remain available for editing and verification.
+
+- Pi Web shows the objective alongside `/goal` or `/goal edit` for recognized starts and edits. Resumes show only `/goal resume`. Automatic continuations from older sessions stay out of user bubbles. Stored messages and model prompts are unchanged.
+
+- Pi Web and the CLI now discover `.claude/skills`, `.github/skills`, `.gemini/skills` and `.codex/skills` in trusted Git repositories. [Personal directories for these tools](README.md#skill-discovery) stay opt-in through Pi settings.
+
+- Matched web routing to the active configuration file. Research respects `toolActivation: "none"` for deferred web tools. Model policy filters late MCP declarations.
+- Restored Pi’s file-tool guidance and clarified question previews and concurrent background work. Model switches now remove the fallback `read` instruction when access is denied. Subagent prompts identify their tools as defaults before policy filtering.
+- Install, update, uninstall and doctor reject a `PI_CODING_AGENT_DIR` outside the default profile to prevent managing the wrong MCP configuration. Rollback preserves unrelated MCP edits made while waiting for idle.
+- **First native MCP upgrade** — The 1.3.6 and adapter-based 1.4.0 updaters reject this release format. Finish active work and use the [new checkout update entry point](docs/patches.md#native-mcp-upgrade).
+- Updated the 11 remaining managed packages, including Pi 1.10.0 and Pi Web 0.22.2. Adapted PUI branding, icons, reasoning summaries, session communication and update controls to the new Web build.
+- Switched to Pi’s native between-turn compaction. A smaller Pi Web fix delivers steering received during virtual-model compaction without an extra model request.
+- Fixed session titles when a custom message starts a turn. Skill instructions now follow tool availability during a run, and `pui-model-policy` now enforces nested/deferred tool calls plus optional per-model `skills` allow/deny rules alongside `tools`.
+- Updated subagents to 27.0.0. Built-in agents can ask the parent a question and send progress updates through native channels. The parent answers by resuming the child. Upstream now handles more of the inherited prompt cleanup. Background requests through the service API respect the same limits of 128 running and 512 queued agents per extension instance.
+- Retired the `/goal` source patch. Install and update restore verified originals. Native parsing preserves literal quotes and multiline edits. Native status and completion reports replace PUI’s status text and completion card. The report is on by default and can incur a separate model charge outside the goal budget. Set `completionSummary.enabled` to `false` in `pi-goal.json` to stop at the tool result.
+- New reasoning-summary configurations leave the provider’s defaults intact. Updates preserve existing GPT-5.6 overrides. See [how to opt back into provider defaults](docs/patches.md#reasoning-summary-defaults).
+- Replaced `pi-mcp-adapter` with Pi built-in MCP. Playwright now connects at startup and runs isolated headless Chrome with six direct tools and deferred access to the rest. PUI preserves edited entries and stops on conflicts. Uninstall backs up Pi settings before full removal.
+- The new updater waits for active child sessions and checks the bridge version after restart. Recovery verifies restored package versions. Native terminal repair reports approval and rebuild failures and supports older npm versions without `approve-scripts`.
+
 ## v1.3.6
 
 - Added `restart.ps1` and `restart.sh` to stop and relaunch Pi Web using the existing platform launch methods, then verify HTTP health, without installing packages or changing configuration or autostart registration. Active sessions are interrupted; run from a separate terminal after finishing work.

@@ -19,7 +19,8 @@ const ORIGINAL = {
       "Give each bg_start task a unique name; names are compared case-insensitively across all currently retained tasks.",
       "Use the Environment returned by bg_start and later bg_* results as the task's immutable launch location; an SSH task stays on that target and cwd even if the active workspace changes.",
       "Set bg_start pty=true only for terminal-aware or interactive TUI programs; keep the default pipe mode for ordinary builds and servers.",
-      "Once bg_start is justified, compose complete bg_* workflows in one assistant response. Every bg_* id accepts a task ID or unique name, and same-task calls execute strictly in source order, not in parallel. For example, emit bg_start(name=\"tests\") → bg_wait(id=\"tests\") → bg_logs(id=\"tests\") together; for an existing task, emit bg_wait → bg_logs together. Different tasks execute in parallel, and bg_status without id is independent.",
+      "All bg_start tasks can report unread completions while the current run continues. Missed notifications are never replayed on a later prompt. Set wakeAgent=true only when a finite task should resume an idle session and the user allows it. Reading a final result through a bg_* tool cancels its notification. Leave wakeAgent off for servers, watchers and tasks you will wait on immediately. Never schedule repeated wake-ups to keep the agent running.",
+      "For tasks that need immediate inspection or waiting, compose complete bg_* workflows in one assistant response. Every bg_* id accepts a task ID or unique name, and same-task calls execute strictly in source order, not in parallel. For example, emit bg_start(name=\"tests\") → bg_wait(id=\"tests\") → bg_logs(id=\"tests\") together; for an existing task, emit bg_wait → bg_logs together. Different tasks execute in parallel, and bg_status without id is independent.",
       "A running bg_start task survives ordinary agent runs but session reload or shutdown terminates it. A task finishing during a run is normally retained through that run; a task that was still running when the agent settled and then finishes while idle is normally retained through the next run.",
       "Use bg_wait only for finite bg_start tasks whose completion is needed. bg_wait includes the latest pipe log line when available; place bg_logs immediately after bg_wait only when full or multiline pipe output or PTY terminal output is needed. Do not poll either tool.",
     ],
@@ -105,8 +106,8 @@ const ORIGINAL = {
 };
 
 const EXPECTED_GUIDELINES = [
-  "Use bg_start only when the user requests background execution, the process must remain available for later interaction, or useful work can proceed concurrently. Otherwise, when the result is needed before continuing, use foreground bash with an appropriate timeout.",
-  "Calls concerning the same task execute in source order; emit dependent bg_* calls in the same assistant response. Different tasks can run concurrently. For finite work, use bg_start → bg_wait and add bg_logs only when multiline pipe or PTY output is needed.",
+  "Use bg_start only when the user requests background execution, the process must remain available for later interaction, or useful work can proceed concurrently. Otherwise, when the result is needed before continuing, use foreground bash with an appropriate timeout. Set wakeAgent=true only for finite tasks with user permission and no immediate wait.",
+  "Calls concerning the same task execute in source order; emit dependent bg_* calls together when needed immediately. Different tasks can run concurrently. When you need a finite task's result immediately, emit bg_start → bg_wait in the same response and add bg_logs only for multiline pipe or PTY output. Otherwise continue independent work without waiting.",
   "Use bg_wait once when finite completion is needed. Do not use it for persistent servers or watchers, poll with bg_status or bg_logs, or wait again after a timeout unless the user asks. A timeout leaves the task running.",
   "Use bg_status only for requested metadata, diagnosis, or listing when the task reference is unknown. Treat a returned Environment as the task's fixed launch host and cwd; an SSH task stays on that target and cwd even if the active workspace changes.",
   "After bg_send, add bg_wait or bg_logs only when completion or fuller output is needed. After bg_kill, add bg_logs only when final output is needed.",
@@ -119,9 +120,9 @@ function fixtureBundle() {
     (_, index) => `import{basename as __puiImport${index}}from"node:path";`,
   ).join("");
   const tools = Object.entries(ORIGINAL).map(([name, tool]) =>
-    `f.registerTool({name:${JSON.stringify(name)},description:${JSON.stringify(tool.description)},promptSnippet:${JSON.stringify(tool.snippet)},promptGuidelines:${JSON.stringify(tool.guidelines)},parameterDescriptions:${JSON.stringify(tool.parameters)}});`
+    `y({name:${JSON.stringify(name)},description:${JSON.stringify(tool.description)},promptSnippet:${JSON.stringify(tool.snippet)},promptGuidelines:${JSON.stringify(tool.guidelines)},parameterDescriptions:${JSON.stringify(tool.parameters)}});`
   ).join("");
-  return `${imports}let S=new Set,appendTaskSnapshotEntry=null,retainedTask="";import{basename as __puiLateImport}from"node:path";function __puiFixturePty(_){let j;j={kind:"pty",pid:_.pid,pty:_};return j}function ru(f,n={}){const snapshotAppender=(task)=>f.appendEntry(task);appendTaskSnapshotEntry=snapshotAppender;f.on("session_start",async(b,M)=>{retainedTask=f.instanceId;appendTaskSnapshotEntry=snapshotAppender});f.on("before_agent_start",()=>appendTaskSnapshotEntry?.(retainedTask));f.on("session_shutdown",async(b,M)=>{retainedTask="";appendTaskSnapshotEntry=null});${tools}}export{ru as default};\n//# sourceMappingURL=index.min.js.map\n`;
+  return `${imports}let h=new Set,appendTaskSnapshotEntry=null,retainedTask="";import{basename as __puiLateImport}from"node:path";function __puiFixturePty(D){let x;x={kind:"pty",pid:D.pid,pty:D};return x}function r0(f,$={}){const y=tool=>f.registerTool(tool);const snapshotAppender=(task)=>f.appendEntry(task);appendTaskSnapshotEntry=snapshotAppender;f.on("session_start",async(z,R)=>{retainedTask=f.instanceId;appendTaskSnapshotEntry=snapshotAppender});f.on("before_agent_start",()=>appendTaskSnapshotEntry?.(retainedTask));f.on("session_shutdown",async(z,R)=>{retainedTask="";appendTaskSnapshotEntry=null});${tools}}export{r0 as default};\n//# sourceMappingURL=index.min.js.map\n`;
 }
 
 async function importFixture(text, dir, name) {
@@ -153,7 +154,7 @@ function createFixturePi(instanceId) {
   };
 }
 
-function makePackage(version = "2.1.1") {
+function makePackage(version = "2.2.0") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-bg-patch-"));
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "@99percentpeople/pi-background-tasks", version }));
   fs.writeFileSync(path.join(dir, "index.min.js"), fixtureBundle(), "utf8");
@@ -236,6 +237,14 @@ test("patchText isolates cached extension factory instances", async (t) => {
   await isolatedB.emit("session_shutdown");
   await isolatedA.emit("before_agent_start");
   assert.deepEqual(isolatedA.entries, ["session-a", "session-a"]);
+  const registry = globalThis[Symbol.for(patchModule().BACKGROUND_ACTIVITY_SYMBOL)];
+  const replacement = createFixturePi("session-a");
+  isolated.default(replacement.pi);
+  await replacement.emit("session_start");
+  await isolatedA.emit("session_shutdown");
+  assert.equal(registry.get("session-a")(), false);
+  await replacement.emit("session_shutdown");
+  assert.equal(registry.has("session-a"), false);
 });
 
 test("patchText is idempotent and fails closed on metadata drift", () => {
@@ -258,7 +267,7 @@ test("apply is version-anchored, records ownership, and verify checks exact outp
   assert.equal(fs.readFileSync(backupFile(dir), "utf8"), original);
   const manifest = JSON.parse(fs.readFileSync(manifestFile(dir), "utf8"));
   assert.equal(manifest.owner, "PUI");
-  assert.equal(manifest.packageVersion, "2.1.1");
+  assert.equal(manifest.packageVersion, "2.2.0");
   assert.equal(manifest.schemaVersion, 1);
   assert.equal(verify(dir).ok, true);
   assert.equal(apply(dir).action, "already-patched");
@@ -302,7 +311,7 @@ test("apply rejects an unexpected package version", (t) => {
   const { apply } = patchModule();
   const dir = makePackage("2.1.2");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  assert.deepEqual(apply(dir), { ok: false, reason: "version-mismatch", expected: "2.1.1", actual: "2.1.2" });
+  assert.deepEqual(apply(dir), { ok: false, reason: "version-mismatch", expected: "2.2.0", actual: "2.1.2" });
 });
 
 test("snapshot restoration reverses an introducing lifecycle patch", (t) => {

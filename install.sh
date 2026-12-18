@@ -5,6 +5,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+  node "$SCRIPT_DIR/lib/pui-config.js" assert-default-profile || exit 1
+fi
 LIB="$SCRIPT_DIR/lib/pui-config.js"
 STACK="$SCRIPT_DIR/stack.json"
 STACK_READER="$SCRIPT_DIR/lib/pui-stack.js"
@@ -112,9 +115,9 @@ stop_existing_piweb_autostart() {
 
 PI_AGENT_DIR="$(expand_path "$(jget configPaths.piAgentDir)")"
 PI_SETTINGS="$(expand_path "$(jget configPaths.piSettings)")"
-PI_WEB_ACCESS="$(expand_path "$(jget configPaths.piWebAccess)")"
+PI_WEB_ACCESS="$(node_config resolve-web-config-path "$(jget configPaths.piWebAccess)" "$(jget configPaths.piAgentDir)")" || { echo "  web config path resolution failed" >&2; exit 1; }
+MCP_NATIVE="$(expand_path "$(jget configPaths.mcpNative)")"
 MCP_SHARED="$(expand_path "$(jget configPaths.mcpShared)")"
-MCP_FOOTER_STATUS="$(jget mcp.footerStatus)"
 PI_FFF_FEATURES="$(expand_path "$(jget configPaths.piFffFeatures)")"
 PI_GOAL="$(expand_path "$(jget configPaths.piGoal)")"
 PUI_SUBAGENTS_CONFIG="$(expand_path "$(jget configPaths.puiSubagents)")"
@@ -179,7 +182,8 @@ fi
 # ---- Phase 2: preserve (G2) ----
 write_phase 2 "preserve existing state"
 G2=1
-for f in "$PI_SETTINGS" "$PI_WEB_ACCESS" "$MCP_SHARED" "$PI_FFF_FEATURES" "$PI_GOAL" "$ASK_USER_CONFIG" "$PUI_SUBAGENTS_CONFIG" "$PUI_REASONING_SUMMARIES" "$PUI_SESSION_TITLES" "$PUI_MODEL_POLICY_CONFIG"; do
+node "$LIB" assert-safe-mcp-backup "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || exit 1
+for f in "$PI_SETTINGS" "$PI_WEB_ACCESS" "$MCP_NATIVE" "$MCP_SHARED" "$PI_FFF_FEATURES" "$PI_GOAL" "$ASK_USER_CONFIG" "$PUI_SUBAGENTS_CONFIG" "$PUI_REASONING_SUMMARIES" "$PUI_SESSION_TITLES" "$PUI_MODEL_POLICY_CONFIG"; do
   if [ -f "$f" ]; then
     BK="$(node_config backup "$f" | tail -1)" || { echo "  backup failed: $f" >&2; G2=0; continue; }
     echo "  backed up: $BK"
@@ -202,6 +206,7 @@ for f in "$PI_SETTINGS" "$PI_WEB_ACCESS" "$MCP_SHARED" "$PI_FFF_FEATURES" "$PI_G
     fi
   fi
 done
+node "$LIB" preflight-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || { gate G2 "preservation" 0; exit 1; }
 gate G2 "preservation" "$G2"
 if [ "$G2" != "1" ]; then exit 1; fi
 
@@ -234,10 +239,15 @@ resolve_piweb_ca_ver() {
 write_phase 3 "Pi Web + Pi runtime parity"
 # A reinstall also replaces shared managed runtimes. Check Pi Web while it is
 # still alive so active work is never mistaken for an idle/unreachable server.
+STANDALONE_EXIT=0
+env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" standalone-busy || STANDALONE_EXIT=$?
+if [ "$STANDALONE_EXIT" -eq 75 ]; then echo "  standalone Pi is active; install deferred" >&2; exit 75; fi
+if [ "$STANDALONE_EXIT" -ne 0 ]; then echo "  could not verify standalone Pi idle state" >&2; exit 1; fi
 if piweb_running; then
+  GLOBAL_ROOT="$(npm root -g)"
   RUNNING_JSON="$(curl -sf --max-time 3 "$PIWEB_URL/api/agent/running" 2>/dev/null)" || { echo "  could not verify Pi Web idle state; install aborted" >&2; exit 1; }
   set +e
-  node -e 'const s=JSON.parse(process.argv[1]);if(!Array.isArray(s.runningSessionIds))process.exit(2);process.exit(s.runningSessionIds.length?75:0)' "$RUNNING_JSON"
+  node -e 'const s=JSON.parse(process.argv[1]),a=s.subagentsActiveSessionIds;if(!Array.isArray(s.runningSessionIds)||(!Array.isArray(a)&&!(a===undefined&&require(process.argv[2]).version==="0.8.11")))process.exit(2);process.exit(s.runningSessionIds.length||a?.length?75:0)' "$RUNNING_JSON" "$GLOBAL_ROOT/@agegr/pi-web/package.json"
   RUNNING_EXIT=$?
   set -e
   if [ "$RUNNING_EXIT" -eq 75 ]; then echo "  active Pi Web sessions detected; install deferred without stopping them" >&2; exit 75; fi
@@ -297,14 +307,14 @@ fi
 gate G3 "runtime parity" "$G3"
 if [ "$G3" != "1" ]; then exit 1; fi
 
-# Apply the temporary exact-version Pi #8782 runtime backport before any
+# Apply the temporary exact-version Pi virtual compaction steering patch before any
 # restart. This is fatal: launching an unpatched PUI Pi Web is unsupported.
 PIWEB_PKG_ROOT="$(npm root -g 2>/dev/null)/@agegr/pi-web"
 if ! node "$SCRIPT_DIR/lib/pui-pi-8782-backport.js" apply "$SCRIPT_DIR" "$PIWEB_PKG_ROOT" >/dev/null; then
-  echo "  Pi #8782 backport could not be applied; install aborted" >&2
+  echo "  Pi virtual compaction steering patch could not be applied; install aborted" >&2
   exit 1
 fi
-echo "  Pi #8782 backport applied to Pi Web runtime"
+echo "  Pi virtual compaction steering patch applied to Pi Web runtime"
 
 PI_STANDALONE_ROOT="$(npm root -g 2>/dev/null)/@earendil-works/pi-coding-agent"
 if ! node "$SCRIPT_DIR/lib/pui-reasoning-summary-patch.js" migrate-legacy "$SCRIPT_DIR" "$PIWEB_PKG_ROOT" "$PI_STANDALONE_ROOT" >/dev/null; then
@@ -384,12 +394,15 @@ fi
 # ---- Phase 4: Pi packages (G4) ----
 write_phase 4 "Pi packages"
 G4=1
-PI_LIST_BEFORE="$(pi list 2>&1 || true)"
-for spec in $(node -e 'const s=require(process.argv[1]);for(const p of s.retiredPiPackages||[])console.log(p)' "$STACK"); do
-  if printf '%s\n' "$PI_LIST_BEFORE" | grep -Fq "$spec"; then
-    echo "  retiring $spec"
-    if ! run_pi_bounded remove "$spec"; then echo "  FAILED to retire: $spec"; G4=0; fi
-  fi
+configured="$(node -e '
+  const s = require(process.argv[1]), file = process.argv[2];
+  const packages = require("node:fs").existsSync(file) ? require(file).packages || [] : [];
+  for (const spec of s.retiredPiPackages || []) {
+    if (packages.some(p => typeof p === "string" && (p === spec || p.startsWith(spec + "@")))) console.log(spec);
+  }' "$STACK" "$PI_SETTINGS")" || exit 1
+for spec in $configured; do
+  echo "  retiring $spec"
+  if ! run_pi_bounded remove "$spec"; then echo "  FAILED to retire: $spec"; exit 1; fi
 done
 for spec in $(node -e 'const s=require(process.argv[1]);for(const p of s.piPackages)console.log(p)' "$STACK"); do
   echo "  pi install $spec"
@@ -446,16 +459,11 @@ else
   echo "  subagent model mapping reconciliation failed" >&2; G4=0
 fi
 
-# PUI opinion: unlimited automatic /goal turns with a readable status line.
-# continuationLimits.automaticTurns = null removes the 25-response ceiling;
-# the dist patch rewrites formatStatus into "Goal: <status> · <reason> · <counter>".
-GOAL_CFG='{"continuationLimits":{"automaticTurns":null,"noProgressTurns":3}}'
+# Apply stack-owned continuation limits and retire any owned legacy pi-goal patch.
+GOAL_CFG="$(jget goal)"
 node_config merge-object "$PI_GOAL" "$GOAL_CFG" >/dev/null || { echo "  pi-goal settings merge failed" >&2; G4=0; }
-if ! node "$SCRIPT_DIR/lib/pui-goal-patch.js" apply >/dev/null 2>&1; then
-  echo "  pi-goal status patch could not be applied (version drift); the turn counter may still show 'automatic Unlimited'." >&2
-else
-  echo "  pi-goal configured for unlimited turns with a readable status line"
-fi
+node "$SCRIPT_DIR/lib/pui-goal-patch.js" remove >/dev/null || { echo "  pi-goal legacy cleanup failed" >&2; gate G4 "packages" 0; exit 1; }
+node "$SCRIPT_DIR/lib/pui-goal-patch.js" verify >/dev/null || { echo "  pi-goal verification failed" >&2; gate G4 "packages" 0; exit 1; }
 
 # Verify the node-pty native binding for @99percentpeople/pi-background-tasks.
 # node-pty ships prebuilds, so this usually passes; if not, approve and rebuild it.
@@ -533,23 +541,9 @@ if [ "$G6" != "1" ]; then exit 1; fi
 
 # ---- Phase 7: MCP + Playwright (G7) ----
 write_phase 7 "MCP + Playwright"
-MCP_DEF="$(node -e 'const s=require(process.argv[1]);process.stdout.write(JSON.stringify({command:s.mcp.command,args:s.mcp.args,lifecycle:s.mcp.lifecycle,directTools:s.mcp.directTools}))' "$STACK")"
-set +e
-node_config set-server "$MCP_SHARED" "$(jget mcp.serverName)" "$MCP_DEF"
-RC=$?
-set -e
-if [ "$RC" -eq 2 ]; then
-  echo "  Existing 'playwright' server has a different configuration. Inspect $MCP_SHARED." >&2
-  gate G7 "mcp" 0; exit 1
-elif [ "$RC" -ne 0 ]; then gate G7 "mcp" 0; exit 1; fi
-# PUI opinion: keep the MCP footer status quiet. mcpFooterStatus="off" clears
-# the "MCP: N server(s) enabled" segment from the extension status bar.
-MCP_FOOTER_CFG="$(node -e 'process.stdout.write(JSON.stringify({settings:{mcpFooterStatus:process.argv[1]}}))' "$MCP_FOOTER_STATUS")"
-node_config merge-object "$MCP_SHARED" "$MCP_FOOTER_CFG" >/dev/null || { echo "  MCP footer status merge failed" >&2; gate G7 "mcp" 0; exit 1; }
-echo "  MCP footer status configured (mcpFooterStatus=$MCP_FOOTER_STATUS)"
+node "$LIB" apply-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || { gate G7 "mcp (config)" 0; exit 1; }
 G7=1
-node -e 'const m=require(process.argv[1]),s=require(process.argv[2]);const p=m.mcpServers&&m.mcpServers.playwright;process.exit(p&&JSON.stringify(p.directTools)===JSON.stringify(s.mcp.directTools)&&m.settings?.disableProxyTool!==true?0:1)' "$MCP_SHARED" "$STACK" || G7=0
-[ "$(node -e 'const m=require(process.argv[1]);process.stdout.write(m.settings?.disableProxyTool===true?"1":"0")' "$MCP_SHARED")" = "1" ] && echo "  MCP proxy is disabled by settings.disableProxyTool; PUI requires it for non-direct tools." >&2
+node "$LIB" verify-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || G7=0
 gate G7 "mcp (config)" "$G7"
 if [ "$G7" != "1" ]; then exit 1; fi
 
@@ -693,10 +687,10 @@ PI_VER="$(pi --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
 PW_CA="$(resolve_piweb_ca_ver)"
 if [ -n "$PW_CA" ] && [ "$PI_VER" = "$PW_CA" ]; then SMOKE+=("[PASS] 3. runtime parity ($PI_VER)"); else SMOKE+=("[WARN] 3. runtime parity pi=$PI_VER piweb=${PW_CA:-unresolved}"); fi
 PI_LIST="$(pi list 2>&1 || true)"
-echo "$PI_LIST" | grep -q pi-subagents && echo "$PI_LIST" | grep -q pi-web-access && echo "$PI_LIST" | grep -q pi-mcp-adapter && echo "$PI_LIST" | grep -q pi-goal && echo "$PI_LIST" | grep -q pi-accounts && echo "$PI_LIST" | grep -q pi-usage && echo "$PI_LIST" | grep -q rpiv-ask-user-question && echo "$PI_LIST" | grep -q pi-fff && echo "$PI_LIST" | grep -q pi-background-tasks && SMOKE+=("[PASS] 4. all packages visible") || { SMOKE+=("[FAIL] 4. missing packages"); G9=0; }
+echo "$PI_LIST" | grep -q pi-subagents && echo "$PI_LIST" | grep -q pi-web-access && echo "$PI_LIST" | grep -q pi-goal && echo "$PI_LIST" | grep -q pi-accounts && echo "$PI_LIST" | grep -q pi-usage && echo "$PI_LIST" | grep -q rpiv-ask-user-question && echo "$PI_LIST" | grep -q pi-fff && echo "$PI_LIST" | grep -q pi-background-tasks && SMOKE+=("[PASS] 4. all packages visible") || { SMOKE+=("[FAIL] 4. missing packages"); G9=0; }
 node -e 'const s=require(process.argv[1]);const r=["read","bash","edit","write","grep","find","ls"];for(const t of r)if(!Array.isArray(s.defaultTools)||s.defaultTools.indexOf(t)<0)process.exit(1)' "$PI_SETTINGS" && SMOKE+=("[PASS] 5/6. defaultTools present") || { SMOKE+=("[FAIL] 5/6. missing defaultTools"); G9=0; }
 node -e 'const w=require(process.argv[1]);if(w.searchRouting.providers.indexOf("duckduckgo")<0||w.fetchRouting.allowRemoteHostedProviders!==false)process.exit(1)' "$PI_WEB_ACCESS" && SMOKE+=("[PASS] 7/8. keyless web configured") || { SMOKE+=("[FAIL] 7/8. keyless web"); G9=0; }
-node -e 'const m=require(process.argv[1]);if(!m.mcpServers||!m.mcpServers.playwright)process.exit(1)' "$MCP_SHARED" && SMOKE+=("[PASS] 11. playwright MCP present") || { SMOKE+=("[FAIL] 11. playwright MCP"); G9=0; }
+node "$LIB" verify-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null && SMOKE+=("[PASS] 11. playwright MCP present") || { SMOKE+=("[FAIL] 11. playwright MCP"); G9=0; }
 echo "$PI_LIST" | grep -q pi-goal && SMOKE+=("[PASS] 12. pi-goal package visible") || { SMOKE+=("[FAIL] 12. pi-goal not visible"); G9=0; }
 echo "$PI_LIST" | grep -q pi-background-tasks && SMOKE+=("[PASS] 13. pi-background-tasks package visible") || { SMOKE+=("[FAIL] 13. pi-background-tasks not visible"); G9=0; }
 SMOKE+=("[DEFERRED] 9/10. two parallel subagents + retrieval — manual release gate (needs live model)")

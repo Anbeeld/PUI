@@ -12,11 +12,18 @@ jobs:
   unit-tests:
     name: Complete Node test suite
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.19.0", "22.24.0", "24.24.0", "26.15.0"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
+      - name: Exercise npm 12 on current LTS
+        if: matrix.node == '26.15.0'
+        run: npm install --global npm@12.2.3
       - run: npm test
       - run: npm run release:validate
       - name: Verify release tag matches package version
@@ -28,7 +35,7 @@ jobs:
           fi
       - name: Verify exact Pi Web integration fixture
         run: npm run release:verify-pi-web
-      - name: "Verify exact Pi #8782 runtime backport artifact"
+      - name: "Verify legacy #8782 and virtual compaction steering"
         run: npm run release:verify-pi-8782
       - name: Verify exact published prompt patch artifacts
         run: npm run release:verify-prompt-patches
@@ -39,7 +46,10 @@ jobs:
     name: Windows static checks
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "24.24.0"
       - name: PowerShell parse check
         shell: pwsh
         run: |
@@ -56,8 +66,8 @@ jobs:
     name: macOS static checks
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
       - name: bash syntax check
@@ -72,8 +82,8 @@ jobs:
     name: Linux static checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
       - name: bash syntax check

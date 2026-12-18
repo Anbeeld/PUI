@@ -15,10 +15,10 @@ const {
 test("the repository release pins every managed direct component", () => {
   const release = loadRelease(repoRoot);
   assert.deepEqual(validateRelease(release), []);
-  assert.equal(release.version, "1.3.6");
-  assert.equal(release.stack.reasoningSummaryPatch.revision, 21, "v1.3.6 retains on-demand thinking for non-Responses APIs");
-  assert.equal(release.stack.backgroundTasksPromptPatch.revision, 3, "v1.3.6 must publish background activity and guard PTY teardown");
-  assert.equal(release.stack.sessionCommunicationPatch.revision, 2, "v1.3.6 must keep sessions alive while background tasks run");
+  assert.equal(release.version, "1.4.0");
+  assert.equal(release.stack.reasoningSummaryPatch.revision, 24, "Runtime ownership includes repository skills and Pi Web goal bubble projection");
+  assert.equal(release.stack.backgroundTasksPromptPatch.revision, 5, "PUI must publish background activity and guard PTY teardown");
+  assert.equal(release.stack.sessionCommunicationPatch.revision, 4, "Pi Web must prepare MCP for goal prompts");
   assert.deepEqual(release.stack.skillLoaderExtension, {
     schemaVersion: 1,
     target: "~/.pi/agent/extensions/pui-skill-loader",
@@ -60,19 +60,15 @@ test("the repository release pins every managed direct component", () => {
   assert.equal(release.stack.configPaths.puiModelPolicy, "~/.config/pui/model-policy.json");
   assert.deepEqual(release.stack.sessionCommunicationPatch, {
     schemaVersion: 1,
-    revision: 2,
+    revision: 4,
     piWebPackage: "@agegr/pi-web",
-    piWebVersion: "0.8.11",
+    piWebVersion: "0.22.2",
     chunk: ".next/server/chunks/6429.js",
     sidecar: ".next/server/pui-session-broker.cjs",
     backupSuffix: ".pui-session-original",
     manifest: ".next/server/.pui-session-communication.json",
   });
-  assert.deepEqual(release.stack.reasoningSummaries.modelModes, {
-    "gpt-5.6-sol": "detailed",
-    "gpt-5.6-terra": "detailed",
-    "gpt-5.6-luna": "detailed",
-  });
+  assert.deepEqual(release.stack.reasoningSummaries.modelModes, {});
   for (const spec of Object.values(release.managed)) {
     assert.match(spec, /@\d+\.\d+\.\d+$/);
     assert.doesNotMatch(spec, /@latest$/);
@@ -152,7 +148,7 @@ test("release validation rejects rolling managed versions", () => {
   assert.match(validateRelease(invalidSkillLoader).join("\n"), /skillLoaderExtension/i);
 });
 
-test("active releases require the Pi #8782 backport helper", (t) => {
+test("active releases require the Pi #8782 and repository skills helpers and verifiers", (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-backport-release-files-"));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const release = loadRelease(repoRoot);
@@ -160,11 +156,64 @@ test("active releases require the Pi #8782 backport helper", (t) => {
   const errors = validateRelease(release).join("\n");
   assert.match(errors, /missing required release file lib\/pui-pi-8782-backport\.js/);
   assert.match(errors, /missing required release file tests\/verify-pi-8782-backport\.js/);
+  assert.match(errors, /missing required release file lib\/pui-repository-skills\.js/);
+  assert.match(errors, /missing required release file tests\/verify-repository-skills\.js/);
+});
+
+test("1.4.0 permits native reasoning defaults while validating explicit modes and keys", () => {
+  const release = loadRelease(repoRoot);
+  for (const modes of [{}, { "openai/gpt-5.6-sol": "concise" }]) {
+    release.stack.reasoningSummaries.modelModes = modes;
+    assert.deepEqual(validateRelease(release), []);
+  }
+  for (const modes of [[], null, { " bad": "auto" }, { "": "detailed" }, { model: "invalid" }]) {
+    release.stack.reasoningSummaries.modelModes = modes;
+    assert.match(validateRelease(release).join("\n"), /reasoningSummaries\.modelModes/);
+  }
+});
+
+test("1.4.0 requires native Playwright and retires the adapter without breaking historical releases", () => {
+  const release = loadRelease(repoRoot);
+  const historical = structuredClone(release);
+  assert.equal(Object.hasOwn(release.stack.mcp, "footerStatus"), false);
+  const unsafe = structuredClone(release);
+  unsafe.stack.mcp.footerStatus = "off";
+  assert.match(validateRelease(unsafe).join("\n"), /mcp.footerStatus/);
+  historical.version = "1.3.6";
+  historical.stack.mcp.footerStatus = "off";
+  delete historical.stack.configPaths.mcpNative;
+  delete historical.stack.mcp.exposure;
+  delete historical.stack.mcp.toolExposure;
+  historical.stack.upstream.mcpAdapter = { npm: "pi-mcp-adapter", version: "2.29.0" };
+  historical.stack.piPackages.push("npm:pi-mcp-adapter@2.29.0");
+  historical.stack.reasoningSummaries.modelModes = {};
+  assert.match(validateRelease(historical).join("\n"), /reasoningSummaries\.modelModes/);
+  historical.stack.reasoningSummaries.modelModes = {
+    "gpt-5.6-sol": "detailed",
+    "gpt-5.6-terra": "detailed",
+    "gpt-5.6-luna": "detailed",
+  };
+  assert.deepEqual(validateRelease(historical), []);
+  for (const mutate of [
+    s => s.upstream.mcpAdapter = historical.stack.upstream.mcpAdapter,
+    s => s.retiredPiPackages = [],
+    s => s.configPaths.mcpNative = s.configPaths.mcpShared,
+    s => s.mcp.exposure = "direct",
+    s => s.mcp.args.pop(),
+    s => s.mcp.command = "other",
+    s => delete s.mcp.toolExposure.browser_click,
+    s => s.mcp.toolExposure.browser_other = "direct",
+  ]) {
+    const changed = structuredClone(release);
+    mutate(changed.stack);
+    assert.match(validateRelease(changed).join("\n"), /MCP/i);
+  }
 });
 
 test("release validation permits future prompt revisions with the stable ownership schema", () => {
   const future = loadRelease(repoRoot);
   future.version = "1.2.2";
+  future.stack.mcp.footerStatus = "off";
   future.stack.backgroundTasksPromptPatch.revision = 3;
   future.stack.subagentsPromptPatch.revision = 5;
   assert.deepEqual(validateRelease(future), []);
@@ -173,6 +222,7 @@ test("release validation permits future prompt revisions with the stable ownersh
 test("reasoning-summary ownership starts with v1.2.0", () => {
   const historical = loadRelease(repoRoot);
   historical.version = "1.1.3";
+  historical.stack.mcp.footerStatus = "off";
   delete historical.stack.reasoningSummaryPatch;
   assert.deepEqual(validateRelease(historical), []);
 });
@@ -245,5 +295,43 @@ test("v1.3.6 validates the bounded startup catalog refresh configuration", () =>
     const invalid = structuredClone(release);
     invalid.stack.piWeb.modelRefresh.timeoutMs = timeoutMs;
     assert.ok(validateRelease(invalid).some(error => error.includes("piWeb.modelRefresh.timeoutMs")));
+  }
+});
+
+test("1.4.0 certifies the complete Pi 1.x composition and goal policy", () => {
+  const release = loadRelease(repoRoot);
+  release.version = "1.4.0";
+  assert.deepEqual(validateRelease(release), []);
+  assert.equal(release.stack.upstream.agentRuntime.version, "1.10.0");
+  assert.equal(release.stack.upstream.gui.version, "0.22.2");
+  assert.equal(release.stack.mcp.args[1], "@playwright/mcp@0.0.87");
+  for (const [mutate, expected] of [
+    [s => delete s.goal, /goal.continuationLimits/],
+    [s => s.goal.continuationLimits.noProgressTurns = "3", /goal.continuationLimits/],
+    [s => s.goal.continuationLimits.automaticTurns = 25, /goal.continuationLimits/],
+    [s => s.piPackages.pop(), /piPackages/],
+    [s => s.piPackages[1] = s.piPackages[0], /piPackages/],
+    [s => delete s.upstream.accounts, /accounts/],
+    [s => s.upstream.agentRuntime.npm = "other", /agentRuntime/],
+    [s => s.sessionCommunicationPatch.revision--, /sessionCommunicationPatch/],
+    [s => s.reasoningSummaryPatch.revision--, /reasoningSummaryPatch/],
+  ]) {
+    const modified = structuredClone(release);
+    mutate(modified.stack);
+    assert.match(validateRelease(modified).join("\n"), expected);
+  }
+});
+
+test("CI tests the minimum Node and supported LTS releases", () => {
+  for (const name of ["integration", "tests"]) {
+    const workflow = fs.readFileSync(path.join(repoRoot, ".github", "workflows", name + ".yml"), "utf8");
+    assert.match(workflow, /actions\/checkout@v7\.0\.1/);
+    assert.match(workflow, /actions\/setup-node@v7\.2\.0/);
+    assert.match(workflow, /26\.15\.0/);
+    assert.match(workflow, /22\.24\.0/);
+    if (name === "tests") {
+      assert.ok(workflow.includes(loadRelease(repoRoot).stack.minimumNode));
+      assert.match(workflow, /24\.24\.0/);
+    }
   }
 });

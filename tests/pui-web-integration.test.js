@@ -27,8 +27,8 @@ nextArgs.push("-H", hostname);
 startServer();
 `);
   fs.mkdirSync(path.join(root, ".next", "static", "chunks", "app"), { recursive: true });
-  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agegr/pi-web", version: "0.8.11" }));
-  fs.writeFileSync(path.join(root, ".next", "server", "app", "api", "app-update", "route.js"), 'x={62445:(a,b,c)=>{"use strict";c.r(b),c.d(b,{GET:()=>l,dynamic:()=>g});let g="force-dynamic",h="0.8.11";let u="registry.npmjs.org/@agegr%2Fpi-web/latest"},63033:a=>{}}');
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agegr/pi-web", version: "0.22.2" }));
+  fs.writeFileSync(path.join(root, ".next", "server", "app", "api", "app-update", "route.js"), 'x={62445:(a,b,c)=>{"use strict";c.r(b),c.d(b,{GET:()=>l,dynamic:()=>g});let g="force-dynamic",k="0.22.2";let u="registry.npmjs.org/@agegr%2Fpi-web/latest"},63033:a=>{}}');
   fs.writeFileSync(path.join(root, ".next", "server", "app", "index.html"), '<html><body><script src="/_next/static/chunks/app/page-build.js?pui=a1b2c3d4e5f6"></script>PUI</body></html>');
   fs.writeFileSync(path.join(root, ".next", "static", "chunks", "app", "page-build.js"), "branding bytes");
 }
@@ -68,7 +68,7 @@ test("remove restores every pre-operation byte when a later removal fails", (t) 
 test("Pi Web integration fails closed on an unexpected package layout", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-web-invalid-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agegr/pi-web", version: "0.8.11" }));
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agegr/pi-web", version: "0.22.2" }));
   assert.throws(() => applyIntegration({ repoRoot, piWebRoot: root }), /expected.*app-update/i);
 });
 
@@ -144,7 +144,7 @@ test("restart control mirrors the sidebar refresh button footprint and theming",
 
 test("bridge integration verification checks the exact pinned Pi Web version", () => {
   const stack = require(path.join(repoRoot, "stack.json"));
-  assert.equal(stack.upstream.gui.version, "0.8.11");
+  assert.equal(stack.upstream.gui.version, "0.22.2");
   assert.equal(typeof verifyIntegration, "function");
 });
 
@@ -614,8 +614,9 @@ test("bridge restart delegates to the updater and returns acceptance", async (t)
 });
 
 test("patched app-update route exposes a PUT restart action", () => {
-  const original = 'x={62445:(a,b,c)=>{"use strict";c.r(b),c.d(b,{GET:()=>l,dynamic:()=>g});let g="force-dynamic",h="0.8.11";let u="registry.npmjs.org/@agegr%2Fpi-web/latest"},63033:a=>{}}';
-  const patched = patchRoute(original, "0.8.11");
+  const original = 'x={62445:(a,b,c)=>{"use strict";c.r(b),c.d(b,{GET:()=>l,dynamic:()=>g});let g="force-dynamic",k="0.22.2";let u="registry.npmjs.org/@agegr%2Fpi-web/latest"},63033:a=>{}}';
+  const patched = patchRoute(original, "0.22.2");
+  assert.ok(patched.includes('releaseUrl:""'), "native update notice must remain suppressed");
   assert.match(patched, /PUT:\(\)=>k/);
   assert.match(patched, /f\.restart\(\)/);
 });

@@ -1,491 +1,248 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 
-const {
-  patchText,
-  patchCompletionText,
-  patchCompletionCall,
-  patchCompletionDisplay,
-  patchCompletionLimit,
-  patchCompletionPrompt,
-  patchCommandParser,
-  apply,
-  verify,
-  FN_START,
-  NEW_FN,
-  NEW_COMPLETION_METHOD,
-  SENTINEL,
-  COMPLETION_SENTINEL,
-  ENTRY_SENTINEL,
-  COMMAND_SENTINEL,
-} = require("../lib/pui-goal-patch.js");
+const { remove, verify, artifactFiles } = require("../lib/pui-goal-patch.js");
+const sha = text => crypto.createHash("sha256").update(text).digest("hex");
 
-// A minimal chunk fixture: the original formatStatus body followed by another
-// function declaration, so the "\nfunction " end boundary resolves like the
-// real bundle. Helpers are stubbed to the stable imported names the replacement
-// calls (safeGoalMenuText, formatDuration, formatTokenCount, DEFAULT_GOAL_SETTINGS).
-const ORIGINAL_FN =
-  "function formatStatus(goal, automaticTurnLimit = DEFAULT_GOAL_SETTINGS.continuationLimits.automaticTurns) {\n" +
-  '  if (!goal) return void 0;\n' +
-  '  if (goal.status === "complete") return "complete";\n' +
-  '  const automatic = automaticTurnLimit === null ? "automatic Unlimited" : `automatic ${goal.automaticModelTurns}/${automaticTurnLimit}`;\n' +
-  '  if (goal.status === "usage_limited") return `usage \\xB7 ${automatic}`;\n' +
-  "  return `active ${formatDuration(goal.timeUsedSeconds)} \\xB7 ${automatic}`;\n" +
-  "}\n\n";
-
-function sampleChunk() {
-  return (
-    'var DEFAULT_GOAL_SETTINGS = { continuationLimits: { automaticTurns: 25 } };\n' +
-    "function safeGoalMenuText(s) { return s; }\n" +
-    "function formatDuration(s) { return s + \"s\"; }\n" +
-    "function formatTokenCount(n) { return n >= 1000 ? (n / 1000) + \"k\" : String(n); }\n\n" +
-    ORIGINAL_FN +
-    "function formatBudget(goal) { return goal.tokensUsed + \"/\" + goal.tokenBudget; }\n"
-  );
-}
-
-// Evaluate the replacement function with stubs for its module-scoped helpers,
-// so the exact bytes written to the dist are tested for every goal state.
-function makeFormatStatus() {
-  const body = NEW_FN.replace(SENTINEL + "\n", "") + "\nreturn formatStatus;";
-  return new Function(
-    "safeGoalMenuText",
-    "formatDuration",
-    "formatTokenCount",
-    "DEFAULT_GOAL_SETTINGS",
-    body,
-  )(
-    (s) => s,
-    (s) => `${s}s`,
-    (n) => (n >= 1000 ? `${n / 1000}k` : String(n)),
-    { continuationLimits: { automaticTurns: 25 } },
-  );
-}
-
-function makeCompletionStatus() {
-  const body = `return { ${NEW_COMPLETION_METHOD} };`;
-  return new Function("formatDuration", "STATUS_KEY", "setTimeout", body)(
-    (s) => `${s}s`,
-    "goal",
-    (callback, delay) => ({ callback, delay }),
-  ).showCompletionStatus;
-}
-
-const ORIGINAL_COMPLETION_METHOD =
-  "class GoalRuntime {\n" +
-  "  showCompletionStatus(ctx) {\n" +
-  "    this.clearCompletionStatusTimer();\n" +
-  '    ctx.ui.setStatus(STATUS_KEY, "complete");\n' +
-  "    this.completionStatusTimer = setTimeout(() => {\n" +
-  "      this.completionStatusTimer = void 0;\n" +
-  "      ctx.ui.setStatus(STATUS_KEY, void 0);\n" +
-  "    }, 8e3);\n" +
-  "  }\n" +
-  "  clearCompletionStatusTimer() {}\n" +
-  "}\n";
-
-const ORIGINAL_COMPLETION_CALL =
-  "      runtime.clearCompletedGoal(ctx);\n" +
-  "      runtime.showCompletionStatus(ctx);\n";
-
-const ORIGINAL_COMPLETION_PROMPT =
-  "function goalCompletionGuardBlock(goal) {\n" +
-  "  return `This goal_id is only the goal_complete tool stale-turn guard, not part of the objective. If and only if the goal is fully complete, pass this exact goal_id to goal_complete with the completion summary.`;\n" +
-  "}\n" +
-  "function goalModeRules(goalLabel) {\n" +
-  "  return [\n" +
-  "    `- Only call the goal_complete tool after evidence proves every requirement of ${goalLabel} is satisfied and no required work remains. Pass this exact goal_id and never reuse an id from an older, stopped, replaced, or cleared turn.`\n" +
-  "  ];\n" +
-  "}\n";
-
-const ORIGINAL_COMPLETION_LIMIT =
-  "var MAX_GOAL_TEXT_LENGTH = 4e3;\n" +
-  "var MAX_COMPLETION_SUMMARY_LENGTH = 4e3;\n" +
-  "var MAX_BLOCKER_REASON_LENGTH = 1e3;\n" +
-  "      summary: Type.String({\n" +
-  "        minLength: 1,\n" +
-  "        maxLength: MAX_COMPLETION_SUMMARY_LENGTH,\n" +
-  '        description: "Provide the complete final response that should be shown to the user when the Goal finishes. Include every user-facing deliverable required by the objective and concise verification evidence where relevant. Do not report partial work, remaining work, or promise to deliver content in a later message."\n' +
-  "      })\n" +
-  '      const summary = typeof params.summary === "string" ? params.summary.trim() : "";\n' +
-  '      const rejectionReason = !summary ? "summary is empty" : summary.length > MAX_COMPLETION_SUMMARY_LENGTH ? "summary is too long" : isContradictoryCompletionSummary(summary) ? "summary says the goal is not complete" : void 0;\n' +
-  "function completionDetails(goal2, goalId, summary) {\n" +
-  "  return {\n" +
-  "    goal: goal2.slice(0, MAX_GOAL_TEXT_LENGTH),\n" +
-  "    goal_id: goalId.slice(0, MAX_GOAL_ID_LENGTH),\n" +
-  "    summary: summary.slice(0, MAX_COMPLETION_SUMMARY_LENGTH)\n" +
-  "  };\n" +
-  "}\n";
-
-const ORIGINAL_COMMAND_PARSER = `function parseCommand(args) {
-  const tokens = tokenize(args.trim());
-  if (tokens.length === 0) return { kind: "show" };
-  const [first, ...rest] = tokens;
-  if (first === "pause") return rest.length === 0 ? { kind: "pause" } : "Usage: /goal pause";
-  if (first === "resume") return rest.length === 0 ? { kind: "resume" } : "Usage: /goal resume";
-  if (first === "clear" || first === "stop") return rest.length === 0 ? { kind: "clear" } : "Usage: /goal clear";
-  if (first === "status") return rest.length === 0 ? { kind: "show" } : "Usage: /goal status";
-  if (first === "edit") return parseObjective("edit", rest);
-  return parseObjective("start", tokens);
-}
-function isRemovedQueueCommand(args) {
-  const [first] = tokenize(args.trim());
-  return first !== void 0 && REMOVED_QUEUE_COMMANDS.has(first);
-}
-function parseObjective(kind, tokens) {
-  let tokenBudget;
-  const objectiveTokens = [...tokens];
-  if (objectiveTokens[0] === "--tokens") {
-    const rawBudget = objectiveTokens[1];
-    if (!rawBudget) return "usage";
-    const parsedBudget = parseTokenBudget(rawBudget);
-    if (parsedBudget === void 0) return "invalid";
-    tokenBudget = parsedBudget;
-    objectiveTokens.splice(0, 2);
+function goalFixture(t, count = 0) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-goal-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const tmp = path.join(home, "dist");
+  fs.mkdirSync(path.join(tmp, "chunks"), { recursive: true });
+  const pkg = path.join(home, "package.json");
+  fs.writeFileSync(pkg, JSON.stringify({ name: "@narumitw/pi-goal", version: "0.58.2" }));
+  const files = ["chunks/chunk-runtime.ts", "index.ts", "chunks/chunk-defaults.ts"].map(name => path.join(tmp, name));
+  const native = ["function formatStatus(goal, automaticTurnLimit) {}", "native entry", "  completionSummary: { enabled: true },"];
+  const patched = ["/* pui-goal-patch:structured-status */\n" + native[0],
+    "/* pui-goal-patch:completion-call */", native[2].replace("true", "false")];
+  const manifest = path.join(tmp, "index.ts.pui.json");
+  for (const [i, file] of files.entries()) {
+    fs.writeFileSync(file, i < count ? patched[i] : native[i]);
+    if (i < count) fs.writeFileSync(file + ".pui-original", native[i]);
   }
-  if (objectiveTokens.length === 0) return "usage";
-  return { kind, objective: objectiveTokens.join(" "), tokenBudget };
+  const record = bytes => files.slice(0, count).map((file, i) => ({ file: path.basename(file), sha256: sha(bytes[i]) }));
+  if (count) fs.writeFileSync(manifest, JSON.stringify({ owner: "PUI", version: "0.58.2", originals: record(native), patched: record(patched) }));
+  return { tmp, pkg, manifest, files, native, file: files[0], entry: files[1] };
 }
-function tokenize(input) {
-  const tokens = [];
-  let current = "";
-  let quote;
-  for (const char of input) {
-    if (quote) {
-      if (char === quote) quote = void 0;
-      else current += char;
-      continue;
+
+function bytes(dir) {
+  return Object.fromEntries(fs.readdirSync(dir, { recursive: true }).sort()
+    .filter(name => fs.lstatSync(path.join(dir, name)).isFile())
+    .map(name => [name, fs.readFileSync(path.join(dir, name))]));
+}
+
+test("native goal remains untouched across checks and cleanup, and apply is retired", t => {
+  const { tmp } = goalFixture(t);
+  const before = bytes(tmp);
+  assert.equal(verify(tmp).ok, true);
+  assert.equal(remove(tmp).action, "absent");
+  assert.equal(spawnSync(process.execPath, [require.resolve("../lib/pui-goal-patch.js"), "apply", "--dir", tmp]).status, 64);
+  assert.deepEqual(bytes(tmp), before);
+});
+
+for (const count of [2, 3]) {
+  test("retires " + count + "-file goal patch once and preserves native bytes", t => {
+    const { tmp, files, native, manifest } = goalFixture(t, count);
+    assert.equal(verify(tmp).ok, false);
+    assert.equal(remove(tmp).action, "restored");
+    assert.equal(fs.existsSync(manifest), false);
+    assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), native);
+    for (const file of files) assert.equal(fs.existsSync(file + ".pui-original"), false);
+    assert.equal(verify(tmp).ok, true);
+    assert.equal(remove(tmp).action, "absent");
+  });
+  test("retires verified backups after pristine reset for " + count + " files", t => {
+    const { tmp, files, native } = goalFixture(t, count);
+    files.forEach((file, i) => fs.writeFileSync(file, native[i]));
+    assert.equal(remove(tmp).action, "restored");
+    assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), native);
+    assert.equal(verify(tmp).ok, true);
+  });
+}
+
+test("invalid or newer versions never authorize deleting backups after a native reset", t => {
+  const { tmp, files, native, entry, manifest, pkg } = goalFixture(t, 3);
+  files.forEach((file, i) => fs.writeFileSync(file, native[i]));
+  fs.appendFileSync(entry, "// edit");
+  for (const metadata of [manifest, pkg]) {
+    const original = fs.readFileSync(metadata);
+    for (const version of [" ", "invalid", "0.58", "0.058.1", "0.58.2 ", "0.58.3", 42]) {
+      fs.writeFileSync(metadata, JSON.stringify({ ...JSON.parse(original), version }));
+      const before = bytes(path.dirname(tmp));
+      const reason = metadata === manifest ? "manifest-drift" : "version-mismatch";
+      assert.equal(verify(tmp).reason, reason, JSON.stringify(version));
+      assert.equal(remove(tmp).reason, reason, JSON.stringify(version));
+      assert.deepEqual(bytes(path.dirname(tmp)), before);
     }
-    if (char === '"' || char === "'") {
-      quote = char;
-      continue;
-    }
-    if (/\\s/.test(char)) {
-      if (current) tokens.push(current);
-      current = "";
-      continue;
-    }
-    current += char;
+    fs.writeFileSync(metadata, original);
   }
-  if (current) tokens.push(current);
-  return tokens;
-}
-function parseTokenBudget(value) {
-  const match = /^(\\d+)(k)?$/i.exec(value);
-  return match ? Number(match[1]) * (match[2] ? 1000 : 1) : void 0;
-}
-const REMOVED_QUEUE_COMMANDS = new Set(["add"]);
-`;
-
-const ORIGINAL_COMPLETION_DISPLAY =
-  '    description: "Mark an active /goal complete only when the latest effective Goal contract explicitly says Goal mode is active, supplies the matching current goal_id, and every requirement is verified. Tool visibility alone does not activate Goal mode. Never call for ordinary work, partial progress, blockers, failures, or unverified work.",\n' +
-  '  pi.on("turn_end", (event, ctx) => {\n' +
-  "    runtime.recordAutomaticTurn(ctx, event.message);\n" +
-  '    if (runtime.activeGoal?.status !== "active") {\n' +
-  "      runtime.ensureInactiveGoalContextContract(ctx);\n" +
-  "    }\n" +
-  "  });\n" +
-  '  pi.on("agent_end", (event, ctx) => {};\n' +
-  '        description: "State what was completed and what evidence verified it. Do not use this tool to report partial progress, blockers, failures, or remaining work."\n';
-
-test("command parser preserves initial objective formatting without changing command semantics", () => {
-  const result = patchCommandParser(ORIGINAL_COMMAND_PARSER);
-  assert.equal(result.patched, true);
-  assert.match(result.text, new RegExp(COMMAND_SENTINEL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-  const parseCommand = new Function(`${result.text}\nreturn parseCommand;`)();
-
-  assert.deepEqual(parseCommand("build release\n\n- first\n  - nested"), {
-    kind: "start",
-    objective: "build release\n\n- first\n  - nested",
-    tokenBudget: undefined,
-  });
-  assert.deepEqual(parseCommand('  --tokens 100k   "ship  tests"\n\nthen deploy  '), {
-    kind: "start",
-    objective: "ship  tests\n\nthen deploy",
-    tokenBudget: 100000,
-  });
-  assert.deepEqual(parseCommand("resume"), { kind: "resume" });
-  assert.deepEqual(parseCommand("edit   collapse   remains"), {
-    kind: "edit",
-    objective: "collapse remains",
-    tokenBudget: undefined,
-  });
-  assert.equal(patchCommandParser(result.text).reason, "already-patched");
 });
 
-test("command parser patch fails closed when the exact parser seam drifts", () => {
-  const result = patchCommandParser(ORIGINAL_COMMAND_PARSER.replace('objectiveTokens.join(" ")', 'objectiveTokens.join("-")'));
-  assert.equal(result.patched, false);
-  assert.equal(result.reason, "anchor-missing");
+for (const [name, change] of Object.entries({
+  "modified entry": f => fs.appendFileSync(f.entry, "user edit"),
+  "modified backup": f => fs.appendFileSync(f.files[2] + ".pui-original", "user edit"),
+  "missing backup": f => fs.unlinkSync(f.file + ".pui-original"),
+  "missing manifest": f => fs.unlinkSync(f.manifest),
+  "invalid manifest": f => fs.writeFileSync(f.manifest, "bad"),
+  "incorrect owner": f => fs.writeFileSync(f.manifest, fs.readFileSync(f.manifest, "utf8").replace("PUI", "other")),
+  "mixed reset": f => fs.writeFileSync(f.entry, f.native[1]),
+  "unknown legacy outputs": f => {
+    const record = JSON.parse(fs.readFileSync(f.manifest));
+    delete record.patched;
+    fs.writeFileSync(f.manifest, JSON.stringify(record));
+  },
+  "linked source": f => fs.linkSync(f.entry, path.join(f.tmp, "extra")),
+  "linked backup": f => fs.linkSync(f.entry + ".pui-original", path.join(f.tmp, "extra")),
+  "missing settings source": f => fs.unlinkSync(f.files[2]),
+})) test("preserves all bytes on " + name, t => {
+  const fixture = goalFixture(t, 3);
+  change(fixture);
+  const before = bytes(fixture.tmp);
+  assert.equal(verify(fixture.tmp).ok, false);
+  assert.equal(remove(fixture.tmp).ok, false);
+  assert.deepEqual(bytes(fixture.tmp), before);
 });
 
-test("patchText replaces the whole formatStatus function", () => {
-  const result = patchText(sampleChunk());
-  assert.equal(result.patched, true);
-  assert.equal(result.text.includes(SENTINEL), true);
-  assert.equal(result.text.includes('"automatic Unlimited"'), false);
-  assert.equal(result.text.includes(FN_START), true);
-  assert.equal(result.text.includes('"Goal: "'), true);
-  assert.equal(result.text.includes('parts.join(" \\xB7 ")'), true);
-  assert.equal(result.text.includes("function formatBudget(goal)"), true);
-});
-
-test("patchText is idempotent via the sentinel", () => {
-  const first = patchText(sampleChunk());
-  const second = patchText(first.text);
-  assert.equal(second.patched, false);
-  assert.equal(second.reason, "already-patched");
-  assert.equal(second.text, first.text);
-});
-
-test("patchText fails fast when formatStatus is missing", () => {
-  const result = patchText("function other() { return 1; }\n");
-  assert.equal(result.patched, false);
-  assert.equal(result.reason, "anchor-missing");
-});
-
-test("patchText fails fast when the end boundary is missing", () => {
-  const text = "function formatStatus(goal, automaticTurnLimit = 25) { return void 0; }\n";
-  assert.equal(patchText(text).patched, false);
-});
-
-test("patched function emits the approved status line for every state", () => {
-  const f = makeFormatStatus();
-  assert.equal(f(undefined), undefined);
-  assert.equal(f({ status: "complete", timeUsedSeconds: 10 }), "Goal: complete \xB7 10s");
-  assert.equal(
-    f({ status: "active", timeUsedSeconds: 340, automaticModelTurns: 0 }, 25),
-    "Goal: active \xB7 340s \xB7 0/25",
-  );
-  assert.equal(
-    f({ status: "active", tokenBudget: 50000, tokensUsed: 12000, automaticModelTurns: 3 }, 25),
-    "Goal: active \xB7 12k/50k \xB7 3/25",
-  );
-  assert.equal(
-    f({ status: "usage_limited", automaticModelTurns: 0 }, 25),
-    "Goal: paused \xB7 usage \xB7 0/25",
-  );
-  assert.equal(
-    f({ status: "budget_limited", tokenBudget: 50000, tokensUsed: 50000 }, 25),
-    "Goal: paused \xB7 budget 50k/50k",
-  );
-  assert.equal(
-    f({ status: "paused", safetyPauseCause: "continuation_limit", automaticModelTurns: 25 }, 25),
-    "Goal: paused \xB7 turn limit \xB7 25/25",
-  );
-  assert.equal(
-    f({ status: "paused", safetyPauseCause: "no_progress", automaticModelTurns: 3 }, 25),
-    "Goal: paused \xB7 no progress \xB7 3/25",
-  );
-  assert.equal(f({ status: "paused", automaticModelTurns: 0 }, 25), "Goal: paused \xB7 0/25");
-  assert.equal(
-    f({ status: "waiting", waiting: { reason: "external event" }, automaticModelTurns: 0 }, 25),
-    "Goal: waiting \xB7 external event \xB7 0/25",
-  );
-  assert.equal(f({ status: "blocked", automaticModelTurns: 0 }, 25), "Goal: blocked \xB7 0/25");
-  assert.equal(f({ status: "queued", automaticModelTurns: 0 }, 25), "Goal: queued \xB7 0/25");
-});
-
-test("completion status includes elapsed time and still clears upstream-style", () => {
-  const showCompletionStatus = makeCompletionStatus();
-  const statuses = [];
-  const instance = {
-    clearCompletionStatusTimer() {},
-    completionStatusTimer: undefined,
-  };
-  showCompletionStatus.call(instance, {
-    ui: { setStatus: (_key, value) => statuses.push(value) },
-  }, 10);
-  const timer = instance.completionStatusTimer;
-  assert.deepEqual(statuses, ["Goal: complete \xB7 10s"]);
-  assert.equal(timer.delay, 8e3);
-  timer.callback();
-  assert.deepEqual(statuses, ["Goal: complete \xB7 10s", undefined]);
-});
-
-test("completion method and call are patched independently and idempotently", () => {
-  const method = patchCompletionText(ORIGINAL_COMPLETION_METHOD);
-  assert.equal(method.patched, true);
-  assert.match(method.text, new RegExp(COMPLETION_SENTINEL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-  assert.match(method.text, /formatDuration\(timeUsedSeconds\)/);
-  assert.equal(patchCompletionText(method.text).reason, "already-patched");
-
-  const call = patchCompletionCall(ORIGINAL_COMPLETION_CALL);
-  assert.equal(call.patched, true);
-  assert.match(call.text, new RegExp(ENTRY_SENTINEL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-  assert.match(call.text, /completionTimeUsedSeconds/);
-  assert.match(call.text, /showCompletionStatus\(ctx, completionTimeUsedSeconds\)/);
-  assert.equal(patchCompletionCall(call.text).reason, "already-patched");
-});
-
-test("completion prompt makes summary the complete user-visible result", () => {
-  const result = patchCompletionPrompt(ORIGINAL_COMPLETION_PROMPT);
-  assert.equal(result.patched, true);
-  assert.match(result.text, /complete final response that should be shown to the user/);
-  assert.match(result.text, /Include every user-facing deliverable required by the objective/);
-  assert.match(result.text, /Call goal_complete alone as the final action/);
-  assert.match(result.text, /do not promise to deliver content in a later message/i);
-  assert.equal(patchCompletionPrompt(result.text).reason, "already-patched");
-});
-
-test("completion display promotes only an accepted summary after the inactive contract", () => {
-  const result = patchCompletionDisplay(ORIGINAL_COMPLETION_DISPLAY);
-  assert.equal(result.patched, true);
-  assert.match(result.text, /runtime\.ensureInactiveGoalContextContract\(ctx\);[\s\S]*pi\.sendMessage\(/);
-  assert.match(result.text, /customType: "Goal complete"/);
-  assert.match(result.text, /content: completionSummary/);
-  assert.match(result.text, /display: true/);
-  assert.match(result.text, /triggerTurn: false/);
-  assert.match(result.text, /result\.toolName === GOAL_COMPLETE_TOOL/);
-  assert.match(result.text, /text === `Goal complete: \$\{summary\}`/);
-  assert.match(result.text, /Call it alone as the final action/);
-  assert.match(result.text, /complete final response that should be shown to the user/);
-  assert.equal(patchCompletionDisplay(result.text).reason, "already-patched");
-});
-
-test("completion limit uses only Pi's 50 KB UTF-8 boundary", () => {
-  const result = patchCompletionLimit(ORIGINAL_COMPLETION_LIMIT);
-  assert.equal(result.patched, true);
-  assert.doesNotMatch(result.text, /MAX_COMPLETION_SUMMARY_LENGTH/);
-  assert.doesNotMatch(result.text, /maxLength:/);
-  assert.doesNotMatch(result.text, /summary\.slice/);
-  assert.match(result.text, /Buffer\.byteLength\(summary, "utf8"\)/);
-  assert.match(result.text, /summaryBytes > DEFAULT_MAX_BYTES/);
-  assert.match(result.text, /summary exceeds the 50 KB UTF-8 limit/);
-  assert.match(result.text, /UTF-8 encoded response must not exceed 50 KB/);
-  assert.match(result.text, /summary\n/);
-  assert.equal(patchCompletionLimit(result.text).reason, "already-patched");
-});
-
-test("completion byte validation accepts the boundary and rejects one byte over", () => {
-  const patched = patchCompletionLimit(ORIGINAL_COMPLETION_LIMIT).text;
-  const start = patched.indexOf("      const summaryBytes");
-  const end = patched.indexOf("\nfunction completionDetails");
-  const validationSource = `${patched.slice(start, end)}\n      return rejectionReason;`;
-  const validate = new Function("summary", "DEFAULT_MAX_BYTES", "isContradictoryCompletionSummary", validationSource);
-  const check = (summary) => validate(summary, 50 * 1024, () => false);
-
-  assert.equal(check("a".repeat(50 * 1024)), undefined);
-  assert.equal(check("a".repeat(50 * 1024 + 1)), "summary exceeds the 50 KB UTF-8 limit");
-  assert.equal(check("猫".repeat(Math.floor((50 * 1024) / 3))), undefined);
-  assert.equal(check("猫".repeat(Math.floor((50 * 1024) / 3) + 1)), "summary exceeds the 50 KB UTF-8 limit");
-});
-
-test("completion prompt and display transforms fail closed on upstream drift", () => {
-  assert.equal(patchCompletionPrompt(ORIGINAL_COMPLETION_PROMPT.replace("completion summary", "final summary")).reason, "guard-anchor-missing");
-  assert.equal(patchCompletionDisplay(ORIGINAL_COMPLETION_DISPLAY.replace("turn_end", "turn_finish")).reason, "turn-end-anchor-missing");
-  assert.equal(patchCompletionDisplay(ORIGINAL_COMPLETION_DISPLAY.replace("State what was completed", "Summarize completion")).reason, "description-anchor-missing");
-  assert.equal(patchCompletionLimit(ORIGINAL_COMPLETION_LIMIT.replace("summary.length", "summary.size")).reason, "validation-anchor-missing");
-});
-
-test("completion display emits one durable visible card only for an accepted result", () => {
-  const patched = patchCompletionDisplay(ORIGINAL_COMPLETION_DISPLAY).text;
-  const handlerSource = patched
-    .slice(patched.indexOf('  pi.on("turn_end"'), patched.indexOf('  pi.on("agent_end"'));
-  let turnEnd;
-  const events = [];
-  const pi = {
-    on(name, handler) {
-      if (name === "turn_end") turnEnd = handler;
-    },
-    sendMessage(message, options) {
-      events.push({ kind: "message", message, options });
-    },
-  };
-  const runtime = {
-    activeGoal: undefined,
-    recordAutomaticTurn() {},
-    ensureInactiveGoalContextContract() {
-      events.push({ kind: "inactive-contract" });
-    },
-  };
-  new Function("pi", "runtime", "GOAL_COMPLETE_TOOL", handlerSource)(pi, runtime, "goal_complete");
-
-  turnEnd({
-    message: {},
-    toolResults: [{
-      toolName: "goal_complete",
-      isError: false,
-      content: [{ type: "text", text: "Goal completion rejected: stale goal." }],
-      details: { summary: "A result" },
-    }],
-  }, {});
-  assert.deepEqual(events, [{ kind: "inactive-contract" }]);
-
-  events.length = 0;
-  turnEnd({
-    message: {},
-    toolResults: [{
-      toolName: "goal_complete",
-      isError: false,
-      content: [{ type: "text", text: "Goal complete: The complete story." }],
-      details: { summary: "The complete story." },
-    }],
-  }, {});
-  assert.deepEqual(events, [
-    { kind: "inactive-contract" },
-    {
-      kind: "message",
-      message: { customType: "Goal complete", content: "The complete story.", display: true },
-      options: { triggerTurn: false },
-    },
-  ]);
-});
-
-test("patched function omits the counter when turns are unlimited", () => {
-  const f = makeFormatStatus();
-  assert.equal(f({ status: "active", timeUsedSeconds: 340 }, null), "Goal: active \xB7 340s");
-  assert.equal(f({ status: "usage_limited", automaticModelTurns: 0 }, null), "Goal: paused \xB7 usage");
-});
-
-test("apply writes the patch and verify confirms it", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-goal-test-"));
-  fs.mkdirSync(path.join(tmp, "chunks"), { recursive: true });
-  fs.writeFileSync(
-    path.join(tmp, "chunks", "chunk-AAAA1111.js"),
-    sampleChunk() + ORIGINAL_COMPLETION_METHOD + ORIGINAL_COMPLETION_PROMPT + ORIGINAL_COMMAND_PARSER,
-    "utf8",
-  );
-
-  fs.writeFileSync(
-    path.join(tmp, "index.ts"),
-    ORIGINAL_COMPLETION_LIMIT + ORIGINAL_COMPLETION_DISPLAY + ORIGINAL_COMPLETION_CALL,
-    "utf8",
-  );
-
-  const r = apply(tmp);
-  assert.equal(r.ok, true);
-  assert.equal(r.action, "patched");
-
-  const v = verify(tmp);
-  assert.equal(v.ok, true);
-
-  const r2 = apply(tmp);
-  assert.equal(r2.ok, true);
-  assert.equal(r2.action, "already-patched");
-});
-
-test("apply and verify report missing entry when completion cannot be patched", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-goal-test-"));
-  fs.mkdirSync(path.join(tmp, "chunks"), { recursive: true });
-  fs.writeFileSync(path.join(tmp, "chunks", "chunk-CCCC3333.js"), sampleChunk(), "utf8");
-
-  assert.equal(apply(tmp).ok, false);
+test("unowned patch without any sidecars is not reported clean", t => {
+  const { tmp, entry } = goalFixture(t);
+  fs.appendFileSync(entry, "/* pui-goal-patch:completion-call */");
   assert.equal(verify(tmp).ok, false);
+  assert.equal(remove(tmp).ok, false);
 });
 
-test("apply and verify report missing chunk when the dist has no formatStatus", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-goal-test-"));
-  fs.mkdirSync(path.join(tmp, "chunks"), { recursive: true });
-  fs.writeFileSync(path.join(tmp, "chunks", "chunk-BBBB2222.js"), "function other() { return 1; }\n", "utf8");
-
-  assert.equal(apply(tmp).ok, false);
-  assert.equal(verify(tmp).ok, false);
+test("failed sidecar removal recovers the complete legacy patch for retry", t => {
+  const { tmp, manifest } = goalFixture(t, 3);
+  const before = bytes(tmp);
+  const unlink = fs.unlinkSync;
+  try {
+    fs.unlinkSync = file => { if (file === manifest) throw Error("busy"); unlink(file); };
+    assert.throws(() => remove(tmp), /busy/);
+  } finally { fs.unlinkSync = unlink; }
+  assert.deepEqual(bytes(tmp), before);
+  assert.equal(remove(tmp).action, "restored");
 });
 
-test("apply reports no-chunk when the dist directory is absent", () => {
-  assert.equal(apply(path.join(os.tmpdir(), "pui-goal-missing-" + process.pid)).ok, false);
+test("goal CLI propagates unreadable entry, chunk and ownership metadata", (t) => {
+  const r = goalFixture(t, 3);
+  const { tmp } = r;
+  const cli = require.resolve("../lib/pui-goal-patch.js");
+  const stub = path.join(tmp, "deny-read.cjs");
+  for (const [method, target] of [["readFileSync", r.entry], ["readFileSync", r.file], ["lstatSync", r.entry + ".pui.json"]]) {
+    fs.writeFileSync(stub, `
+      const fs = require("node:fs");
+      const original = fs.${method};
+      fs.${method} = (file, ...args) => {
+        if (file === ${JSON.stringify(target)}) throw Object.assign(Error("read denied"), { code: "EACCES" });
+        return original(file, ...args);
+      };
+    `);
+    const result = spawnSync(process.execPath, ["--require", stub, cli, "remove", "--dir", tmp]);
+    assert.equal(result.status, 1, target);
+    assert.match(String(result.stderr), /read denied/);
+    assert.equal(verify(tmp).reason, "legacy-patch");
+  }
+  assert.equal(remove(tmp).action, "restored");
+  assert.equal(remove(tmp).action, "absent");
+});
+
+test("goal CLI distinguishes drift from an operational removal failure", (t) => {
+  const r = goalFixture(t, 3);
+  const { tmp } = r;
+  const cli = require.resolve("../lib/pui-goal-patch.js");
+  const failCopy = "require('node:fs').copyFileSync = () => { throw Error('write failed') };";
+  const stub = path.join(tmp, "deny-copy.cjs");
+  fs.writeFileSync(stub, failCopy);
+  const failed = spawnSync(process.execPath, ["--require", stub, cli, "remove", "--dir", tmp]);
+  assert.equal(failed.status, 1);
+  assert.match(String(failed.stderr), /write failed/);
+  fs.appendFileSync(r.entry, "// user edit");
+  assert.equal(spawnSync(process.execPath, [cli, "remove", "--dir", tmp]).status, 2);
+  assert.ok(fs.readFileSync(r.entry, "utf8").endsWith("// user edit"));
+});
+
+test("missing or corrupt package.json returns version-mismatch and exit 2 on remove instead of crashing", (t) => {
+  const cli = require.resolve("../lib/pui-goal-patch.js");
+
+  const missingPkg = goalFixture(t, 3);
+  fs.unlinkSync(missingPkg.pkg);
+  assert.equal(verify(missingPkg.tmp).reason, "version-mismatch");
+  assert.equal(remove(missingPkg.tmp).reason, "version-mismatch");
+  assert.equal(spawnSync(process.execPath, [cli, "remove", "--dir", missingPkg.tmp]).status, 2);
+
+  const corruptPkg = goalFixture(t, 3);
+  fs.writeFileSync(corruptPkg.pkg, "{corrupt json", "utf8");
+  assert.equal(verify(corruptPkg.tmp).reason, "version-mismatch");
+  assert.equal(remove(corruptPkg.tmp).reason, "version-mismatch");
+  assert.equal(spawnSync(process.execPath, [cli, "remove", "--dir", corruptPkg.tmp]).status, 2);
+});
+
+function packageFixture(t, count) {
+  const { tmp } = goalFixture(t, count);
+  const home = path.dirname(tmp);
+  const goal = path.join(home, ".pi", "agent", "npm", "node_modules", "@narumitw", "pi-goal");
+  const dist = path.join(goal, "dist");
+  fs.cpSync(tmp, dist, { recursive: true });
+  fs.copyFileSync(path.join(home, "package.json"), path.join(goal, "package.json"));
+  const run = command => {
+    const result = spawnSync(process.execPath, [require.resolve("../lib/pui-updater.js"), command, path.join(home, "snapshot")], {
+      env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: "utf8", windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  return { run, dist };
+}
+
+for (const count of [2, 3]) test("transaction restores retired " + count + "-file patch on later failure", t => {
+  const { run, dist } = packageFixture(t, count);
+  const before = bytes(dist);
+  run("snapshot-packages");
+  assert.equal(remove(dist).action, "restored");
+  assert.equal(verify(dist).ok, true);
+  run("restore-packages");
+  assert.deepEqual(bytes(dist), before);
+  assert.equal(verify(dist).reason, "legacy-patch");
+});
+
+test("package rollback after goal cleanup restores obsolete owned backups and leaves unrelated files alone", t => {
+  const { run, dist } = packageFixture(t);
+  const staleChunkBackup = path.join(dist, "chunks", "chunk-OLD00000.ts.pui-original");
+  fs.writeFileSync(staleChunkBackup, "// stale 0.58.1 chunk", "utf8");
+  const staleManifest = {
+    owner: "PUI",
+    version: "0.58.1",
+    originals: [
+      { file: "chunk-OLD00000.ts", sha256: sha("// stale 0.58.1 chunk") },
+      { file: "index.ts", sha256: sha("// stale 0.58.1 index") },
+      { file: "chunk-defaults.ts", sha256: sha("// stale 0.58.1 defaults") },
+    ],
+  };
+  const manifest = path.join(dist, "index.ts.pui.json");
+  fs.writeFileSync(manifest, JSON.stringify(staleManifest));
+  const unrelated = path.join(dist, "chunks", "chunk-extra.ts.pui-original");
+  fs.writeFileSync(unrelated, "untouched");
+  fs.appendFileSync(staleChunkBackup, "user edit");
+  assert.throws(() => artifactFiles(dist), /backup drift/);
+  assert.equal(remove(dist).reason, "backup-drift");
+  fs.writeFileSync(staleChunkBackup, "// stale 0.58.1 chunk");
+  fs.writeFileSync(manifest, JSON.stringify(staleManifest).replace("chunk-OLD00000.ts", "unrelated.txt"));
+  assert.throws(() => artifactFiles(dist), /Invalid goal snapshot chunk/);
+  assert.equal(remove(dist).reason, "manifest-drift");
+  fs.writeFileSync(manifest, JSON.stringify(staleManifest));
+  run("snapshot-packages");
+  const cleaned = remove(dist);
+  assert.equal(cleaned.ok, true, JSON.stringify(cleaned));
+  assert.equal(cleaned.action, "restored");
+  assert.equal(verify(dist).ok, true);
+  assert.equal(fs.existsSync(staleChunkBackup), false);
+  fs.writeFileSync(unrelated, "user edit");
+  run("restore-packages");
+  assert.equal(fs.readFileSync(manifest, "utf8"), JSON.stringify(staleManifest));
+  assert.equal(fs.readFileSync(staleChunkBackup, "utf8"), "// stale 0.58.1 chunk");
+  assert.equal(fs.readFileSync(unrelated, "utf8"), "user edit");
+  for (const file of [path.join(dist, "index.ts"), path.join(dist, "chunks", "chunk-runtime.ts")]) assert.equal(fs.existsSync(file + ".pui-original"), false);
 });

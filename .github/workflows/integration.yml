@@ -10,12 +10,19 @@ jobs:
   install-linux:
     name: Clean-environment install + idempotency (non-GUI)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.24.0", "26.15.0"]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
+      - name: Exercise npm 12 on current LTS
+        if: matrix.node == '26.15.0'
+        run: npm install --global npm@12.2.3
       - name: Run installer (fresh, --no-pwa)
         run: ./install.sh --no-pwa
       - name: Run installer again (idempotency)
@@ -29,10 +36,7 @@ jobs:
           if (dup.length) { console.error('duplicates:', dup); process.exit(1); }
           console.log('packages:', JSON.stringify(pk));
           "
-      - name: Assert single playwright MCP entry
+      - name: Verify native Playwright exposure and adapter retirement
         run: |
-          node -e "
-          const m = require(process.env.HOME + '/.config/mcp/mcp.json');
-          const keys = Object.keys(m.mcpServers || {}).filter(k => k === 'playwright');
-          if (keys.length !== 1) { console.error('unexpected playwright entries'); process.exit(1); }
-          "
+          node lib/pui-config.js verify-mcp "$HOME/.pi/agent/mcp.json" "$HOME/.config/mcp/mcp.json" "$HOME/.pi/agent/settings.json"
+          test ! -e "$HOME/.config/mcp/mcp.json"

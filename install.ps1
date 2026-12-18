@@ -33,6 +33,10 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ($env:PI_CODING_AGENT_DIR) {
+  & node (Join-Path $ScriptDir "lib\pui-config.js") assert-default-profile
+  if (-not $?) { exit 1 }
+}
 
 # npm's bulk-advisory audit POST stalls indefinitely on pi's large package tree;
 # every npm child (including the one inside `pi install`) inherits this setting.
@@ -175,7 +179,7 @@ $piWebUrl = [string]$Stack.piWeb.url
 # Resolve paths from stack.json
 $piAgentDir = Expand-Path $Stack.configPaths.piAgentDir
 $piSettings = Expand-Path $Stack.configPaths.piSettings
-$piWebAccess = Expand-Path $Stack.configPaths.piWebAccess
+$mcpNative = Expand-Path $Stack.configPaths.mcpNative
 $mcpShared = Expand-Path $Stack.configPaths.mcpShared
 $piFffFeatures = Expand-Path $Stack.configPaths.piFffFeatures
 $piGoalSettings = Expand-Path $Stack.configPaths.piGoal
@@ -234,13 +238,17 @@ if (-not $g1) {
 # ----------------------------------------------------------------------------
 Write-Phase 2 "preserve existing state"
 $g2 = $true
+$piWebAccess = [string](& node $Lib "resolve-web-config-path" ([string]$Stack.configPaths.piWebAccess) ([string]$Stack.configPaths.piAgentDir))
+if ($LASTEXITCODE -ne 0 -or -not $piWebAccess) { Write-Host "  web config path resolution failed" -ForegroundColor Red; exit 1 }
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { $askResolved = (& node $Lib "resolve-config-path" ([string]$Stack.configPaths.askUserQuestion) ([string]$Stack.askUserQuestion.configRelativePath) 2>&1 | Select-Object -Last 1); $askResolveExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
 $askUserConfig = [string]($askResolved)
 $askUserConfig = $askUserConfig.Trim()
 if ($askResolveExit -ne 0 -or -not $askUserConfig) { Write-Host "  ask-user-question config path resolution failed: $askUserConfig" -ForegroundColor Red; exit 1 }
-$filesToChange = @($piSettings, $piWebAccess, $mcpShared, $piFffFeatures, $piGoalSettings, $askUserConfig, $puiSubagentsConfig, $puiReasoningSummaries, $puiSessionTitles, $puiModelPolicy) | Select-Object -Unique
+& node $Lib "assert-safe-mcp-backup" $mcpNative $mcpShared $piSettings | Out-Null
+if ($LASTEXITCODE -ne 0) { exit 1 }
+$filesToChange = @($piSettings, $piWebAccess, $mcpNative, $mcpShared, $piFffFeatures, $piGoalSettings, $askUserConfig, $puiSubagentsConfig, $puiReasoningSummaries, $puiSessionTitles, $puiModelPolicy) | Select-Object -Unique
 foreach ($f in $filesToChange) {
   if (Test-Path $f) {
     $bk = Invoke-NodeConfig -CfgArgs @("backup", $f)
@@ -279,6 +287,8 @@ foreach ($f in $filesToChange) {
     }
   }
 }
+& node $Lib "preflight-mcp" $mcpNative $mcpShared $piSettings | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Gate G2 "preservation" $false; exit 1 }
 Write-Gate G2 "preservation" $g2
 if (-not $g2) {
   Write-Host "`nPreservation failed. Fix the reported JSON or backup error before re-running." -ForegroundColor Yellow
@@ -292,14 +302,26 @@ Write-Phase 3 "Pi Web + Pi runtime parity"
 
 # A reinstall also replaces shared managed runtimes. Check Pi Web while it is
 # still alive so active work is never mistaken for an idle/unreachable server.
+Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY -ErrorAction SilentlyContinue
+& node (Join-Path $ScriptDir "lib\pui-updater.js") standalone-busy
+if ($LASTEXITCODE -eq 75) { Write-Host "  standalone Pi is active; install deferred" -ForegroundColor Yellow; exit 75 }
+if ($LASTEXITCODE -ne 0) { Write-Host "  could not verify standalone Pi idle state" -ForegroundColor Red; exit 1 }
 $piWebProcesses = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
   $_.CommandLine -match '[\\/]node_modules[\\/]@agegr[\\/]pi-web[\\/]'
 })
 if ($piWebProcesses.Count -gt 0) {
   try { $runningState = Invoke-RestMethod "$piWebUrl/api/agent/running" -TimeoutSec 3 -ErrorAction Stop }
   catch { Write-Host "  could not verify Pi Web idle state; install aborted" -ForegroundColor Red; exit 1 }
-  if (-not $runningState.PSObject.Properties['runningSessionIds']) { Write-Host "  Pi Web returned an invalid activity response; install aborted" -ForegroundColor Red; exit 1 }
-  if (@($runningState.runningSessionIds).Count -gt 0) { Write-Host "  active Pi Web sessions detected; install deferred without stopping them" -ForegroundColor Yellow; exit 75 }
+  if ($null -eq $runningState) { Write-Host "  Pi Web returned an invalid activity response; install aborted" -ForegroundColor Red; exit 1 }
+  $activeChildren = $runningState.subagentsActiveSessionIds
+  if (-not $runningState.PSObject.Properties['subagentsActiveSessionIds']) {
+    $installedWeb = Join-Path (& npm root -g) "@agegr\pi-web\package.json"
+    if (Test-Path -LiteralPath $installedWeb) {
+      try { if ((Get-Content -LiteralPath $installedWeb -Raw | ConvertFrom-Json).version -eq "0.8.11") { $activeChildren = @() } } catch {}
+    }
+  }
+  if ($runningState.runningSessionIds -isnot [array] -or $activeChildren -isnot [array]) { Write-Host "  Pi Web returned an invalid activity response; install aborted" -ForegroundColor Red; exit 1 }
+  if ($runningState.runningSessionIds.Count -gt 0 -or $activeChildren.Count -gt 0) { Write-Host "  active Pi Web sessions detected; install deferred without stopping them" -ForegroundColor Yellow; exit 75 }
 }
 
 # Stop any running pi-web process before npm install (avoids EBUSY on Windows).
@@ -357,7 +379,7 @@ if (-not (Test-Command pi)) {
 Write-Gate G3 "runtime parity" $g3
 if (-not $g3) { exit 1 }
 
-# Apply the temporary exact-version Pi #8782 runtime backport before any
+# Apply the temporary exact-version Pi virtual compaction steering patch before any
 # restart. This is fatal: launching an unpatched PUI Pi Web is unsupported.
 $globalRoot = & npm root -g
 $piWebPkgRoot = Join-Path (Join-Path $globalRoot "@agegr") "pi-web"
@@ -365,8 +387,8 @@ $backportScript = Join-Path $ScriptDir "lib\pui-pi-8782-backport.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $backportScript apply $ScriptDir $piWebPkgRoot 2>&1 | Out-Null; $backportExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($backportExit -ne 0) { Write-Host "  Pi #8782 backport could not be applied; install aborted" -ForegroundColor Red; exit 1 }
-Write-Host "  Pi #8782 backport applied to Pi Web runtime"
+if ($backportExit -ne 0) { Write-Host "  Pi virtual compaction steering patch could not be applied; install aborted" -ForegroundColor Red; exit 1 }
+Write-Host "  Pi virtual compaction steering patch applied to Pi Web runtime"
 
 $standalonePiRoot = Join-Path $globalRoot "@earendil-works\pi-coding-agent"
 $reasoningPatchScript = Join-Path $ScriptDir "lib\pui-reasoning-summary-patch.js"
@@ -404,7 +426,7 @@ if (Test-Path $puiIconsDir) {
       & node $integrationScript apply $ScriptDir $piWebPkgRoot 2>&1 | ForEach-Object { Write-Host "    $_" }
       if ($LASTEXITCODE -ne 0) { throw "Pi Web update integration failed" }
       Write-Host "  branding override applied (icons, favicon, SW cache-bust, title/metadata)"
-    }
+    } else { throw "Pi Web icon directory missing" }
   } catch {
     Write-Host "  PUI branding/icon override failed: $_" -ForegroundColor Red
     exit 1
@@ -443,14 +465,15 @@ Write-Phase 4 "Pi packages"
 $g4 = $true
 $pkgs = $Stack.piPackages
 # Remove packages that PUI previously managed but has explicitly retired.
-$r = Invoke-PiBounded -PiArgs @("list")
-if ($r.exit -eq 0) {
-  foreach ($spec in @($Stack.retiredPiPackages)) {
-    if ($r.out -match [regex]::Escape($spec)) {
-      Write-Host "  retiring $spec"
-      $remove = Invoke-PiBounded -PiArgs @("remove", $spec)
-      if ($remove.out) { $remove.out -split "`n" | ForEach-Object { if ($_) { Write-Host "    $_" } } }
-      if ($remove.exit -ne 0) { Write-Host "  FAILED to retire: $spec" -ForegroundColor Red; $g4 = $false }
+$configured = if (Test-Path -LiteralPath $piSettings) { (Get-Content -LiteralPath $piSettings -Raw | ConvertFrom-Json).packages } else { @() }
+foreach ($spec in @($Stack.retiredPiPackages)) {
+  if ($configured | Where-Object { $_ -is [string] -and ($_ -ceq $spec -or $_.StartsWith("$spec@")) }) {
+    Write-Host "  retiring $spec"
+    $remove = Invoke-PiBounded -PiArgs @("remove", $spec)
+    if ($remove.exit -ne 0) {
+      if ($remove.out) { $remove.out -split "`r?`n" | ForEach-Object { if ($_) { Write-Host "    $_" } } }
+      Write-Host "  FAILED to retire: $spec" -ForegroundColor Red
+      exit 1
     }
   }
 }
@@ -529,10 +552,8 @@ try {
 if ($r.exit -ne 0) { Write-Host "  subagent model mapping reconciliation failed: $($r.out)" -ForegroundColor Red; $g4 = $false }
 else { Write-Host "  subagent fuzzy model mappings configured: $puiSubagentsConfig" }
 
-# PUI opinion: unlimited automatic /goal turns with a readable status line.
-# continuationLimits.automaticTurns = null removes the 25-response ceiling;
-# the dist patch rewrites formatStatus into "Goal: <status> · <reason> · <counter>".
-$goalCfg = '{"continuationLimits":{"automaticTurns":null,"noProgressTurns":3}}'
+# Apply stack-owned continuation limits and retire any owned legacy pi-goal patch.
+$goalCfg = $Stack.goal | ConvertTo-Json -Depth 10 -Compress
 $goalCfgFile = [System.IO.Path]::GetTempFileName()
 [System.IO.File]::WriteAllText($goalCfgFile, $goalCfg, [System.Text.UTF8Encoding]::new($false))
 $r = Invoke-NodeConfig -CfgArgs @("merge-object", $piGoalSettings, "@$goalCfgFile")
@@ -540,10 +561,11 @@ Remove-Item $goalCfgFile -Force -ErrorAction SilentlyContinue
 if ($r.exit -ne 0) { Write-Host "  pi-goal settings merge failed: $($r.out)" -ForegroundColor Red; $g4 = $false }
 $goalPatchScript = Join-Path $ScriptDir "lib\pui-goal-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try { & node $goalPatchScript apply 2>&1 | ForEach-Object { Write-Host "    $_" }; $goalPatchExit = $LASTEXITCODE }
+try { & node $goalPatchScript remove 2>&1 | ForEach-Object { Write-Host "    $_" }; $goalPatchExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($goalPatchExit -ne 0) { Write-Host "  pi-goal status patch could not be applied (version drift); the turn counter may still show 'automatic Unlimited'." -ForegroundColor Yellow }
-else { Write-Host "  pi-goal configured for unlimited turns with a readable status line" }
+if ($goalPatchExit -ne 0) { Write-Host "  pi-goal legacy cleanup failed" -ForegroundColor Red; Write-Gate G4 "packages" $false; exit 1 }
+& node $goalPatchScript verify | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Host "  pi-goal verification failed" -ForegroundColor Red; Write-Gate G4 "packages" $false; exit 1 }
 
 # Verify the node-pty native binding for @99percentpeople/pi-background-tasks.
 # node-pty ships prebuilds, so this usually passes; if not, approve and rebuild it.
@@ -568,7 +590,7 @@ else { Write-Host "  pi-subagents policy applied" }
 $r = Invoke-PiBounded -PiArgs @("list")
 if ($r.exit -eq 0) {
   Write-Host "  pi list:"; $r.out -split "`n" | ForEach-Object { if ($_) { Write-Host "    $_" } }
-  foreach ($p in @("pi-subagents","pi-web-access","pi-mcp-adapter","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) {
+  foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) {
     if ($r.out -notmatch $p) { Write-Host "  package not visible: $p" -ForegroundColor Yellow }
   }
 } else { Write-Host "  pi list failed: $($r.out)" -ForegroundColor Yellow }
@@ -670,40 +692,10 @@ if (-not $g6) { exit 1 }
 # Phase 7 — MCP + Playwright (G7)
 # ----------------------------------------------------------------------------
 Write-Phase 7 "MCP + Playwright"
-$mcpDef = @{
-  command = $Stack.mcp.command
-  args = $Stack.mcp.args
-  lifecycle = $Stack.mcp.lifecycle
-  directTools = @($Stack.mcp.directTools)
-} | ConvertTo-Json -Depth 10 -Compress
-$mcpDefFile = [System.IO.Path]::GetTempFileName()
-[System.IO.File]::WriteAllText($mcpDefFile, $mcpDef, [System.Text.UTF8Encoding]::new($false))
-$r = Invoke-NodeConfig -CfgArgs @("set-server", $mcpShared, $Stack.mcp.serverName, "@$mcpDefFile")
-Remove-Item $mcpDefFile -Force -ErrorAction SilentlyContinue
-if ($r.exit -eq 2) {
-  Write-Host "  $($r.out)" -ForegroundColor Red
-  Write-Host "  Existing 'playwright' server has a different configuration." -ForegroundColor Yellow
-  Write-Host "  Inspect $mcpShared and remove or rename the existing entry before re-running." -ForegroundColor Yellow
-  Write-Gate G7 "mcp" $false; exit 1
-}
-if ($r.exit -ne 0) { Write-Host "  $($r.out)"; Write-Gate G7 "mcp" $false; exit 1 }
-Write-Host "  $($r.out)"
-# PUI opinion: keep the MCP footer status quiet. mcpFooterStatus="off" clears
-# the "MCP: N server(s) enabled" segment from the extension status bar.
-$mcFooterCfg = @{ settings = @{ mcpFooterStatus = [string]$Stack.mcp.footerStatus } } | ConvertTo-Json -Compress
-$mcFooterFile = [System.IO.Path]::GetTempFileName()
-[System.IO.File]::WriteAllText($mcFooterFile, $mcFooterCfg, [System.Text.UTF8Encoding]::new($false))
-$r = Invoke-NodeConfig -CfgArgs @("merge-object", $mcpShared, "@$mcFooterFile")
-Remove-Item $mcFooterFile -Force -ErrorAction SilentlyContinue
-if ($r.exit -ne 0) { Write-Host "  MCP footer status merge failed: $($r.out)" -ForegroundColor Red; Write-Gate G7 "mcp" $false; exit 1 }
-Write-Host "  MCP footer status configured (mcpFooterStatus=$($Stack.mcp.footerStatus))"
-$g7 = $true
-$mcp = Get-Content $mcpShared -Raw | ConvertFrom-Json
-$expectedDirectTools = ConvertTo-Json -InputObject @($Stack.mcp.directTools) -Compress
-$actualDirectTools = ConvertTo-Json -InputObject @($mcp.mcpServers.playwright.directTools) -Compress
-$proxyDisabled = $mcp.settings -and $mcp.settings.disableProxyTool -eq $true
-if (-not $mcp.mcpServers.playwright -or $actualDirectTools -ne $expectedDirectTools -or $proxyDisabled) { $g7 = $false }
-if ($proxyDisabled) { Write-Host "  MCP proxy is disabled by settings.disableProxyTool; PUI requires it for non-direct tools." -ForegroundColor Red }
+& node $Lib "apply-mcp" $mcpNative $mcpShared $piSettings | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Gate G7 "mcp (config)" $false; exit 1 }
+& node $Lib "verify-mcp" $mcpNative $mcpShared $piSettings | Out-Null
+$g7 = $LASTEXITCODE -eq 0
 Write-Gate G7 "mcp (config)" $g7
 if (-not $g7) { exit 1 }
 
@@ -811,7 +803,7 @@ $piListStr = ""
 if ($r.exit -eq 0) {
   $piListStr = $r.out
   $allPkg = $true
-  foreach ($p in @("pi-subagents","pi-web-access","pi-mcp-adapter","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) { if ($r.out -notmatch $p) { $allPkg = $false } }
+  foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) { if ($r.out -notmatch $p) { $allPkg = $false } }
   if ($allPkg) { $smoke += "[PASS] 4. all required packages visible" } else { $smoke += "[FAIL] 4. missing packages"; $g9 = $false }
 } else { $smoke += "[FAIL] 4. pi list failed"; $g9 = $false }
 
@@ -828,8 +820,8 @@ if ($wa.searchRouting.providers -contains "duckduckgo" -and $wa.fetchRouting.all
 } else { $smoke += "[FAIL] 7/8. keyless web misconfigured"; $g9 = $false }
 
 # 11. Playwright MCP entry present
-$mcp = Get-Content $mcpShared -Raw | ConvertFrom-Json
-if ($mcp.mcpServers.playwright) { $smoke += "[PASS] 11. playwright MCP entry present" }
+& node $Lib "verify-mcp" $mcpNative $mcpShared $piSettings | Out-Null
+if ($LASTEXITCODE -eq 0) { $smoke += "[PASS] 11. playwright MCP entry present" }
 else { $smoke += "[FAIL] 11. playwright MCP missing"; $g9 = $false }
 
 # 12. pi-goal extension loaded (structural — package visible)

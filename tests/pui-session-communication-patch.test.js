@@ -17,10 +17,33 @@ function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-session-communication-patch-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, ".next", "server", "chunks"), { recursive: true });
-  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agegr/pi-web", version: "0.8.11" }));
-  fs.writeFileSync(path.join(root, ".next", "server", "chunks", "6429.js"), 'prefix;class Y{constructor(a){this.sessionId=a;this._alive=!0;this.pendingPromptCount=0;this.inner={isStreaming:!1,isCompacting:!1,isBashRunning:!1}}isRunning(){return this._alive&&(this.pendingPromptCount>0||this.inner.isStreaming||this.inner.isCompacting||this.inner.isBashRunning)}}globalThis.__puiTestSession=Y;function B(){return globalThis.__piSessions}function I(a){return B().get(a)}function K(){return []}async function P(a,b,c,d={}){return{session:B().get(a),realSessionId:a}}d()}catch(a){d(a)}})},71069:suffix');
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agegr/pi-web", version: "0.22.2" }));
+  fs.writeFileSync(path.join(root, ".next", "server", "chunks", "6429.js"), 'prefix;class Y{route(a,E){let r=this.mcpHost&&!this.inner.isStreaming?(0,E.Ai)("string"==typeof a.message?a.message:"",this.extensionCommandCandidates()):"none";return r}constructor(a){this.sessionId=a;this._alive=!0;this.pendingPromptCount=0;this.manualCompactionWork=new Set;this.shellRunning=false;this.inner={isStreaming:!1,isCompacting:!1,isBashRunning:!1}}isRunning(){return this._alive&&(this.pendingPromptCount>0||this.inner.isStreaming||this.inner.isCompacting||this.manualCompactionWork.size>0||this.shellRunning)}}globalThis.__puiTestSession=Y;var e=c(75430),f=c(55511),g=c(29021),h=c(49507),i=c(18904),j=c(28994),k=c(53303),l=c(40402),m=c(58864);function L(){return globalThis.__piSessions}function U(a){return L().get(a)}function Z(a={}){return []}async function ah(a,b,c,d={}){return{session:L().get(a),realSessionId:a}}d()}catch(a){d(a)}})},57815:suffix');
   return root;
 }
+
+test("only model-producing goal commands upgrade skipped MCP preparation to wait", (t) => {
+  const { patchText } = require("../lib/pui-session-communication-patch.js");
+  const source = fs.readFileSync(path.join(fixture(t), ".next/server/chunks/6429.js"), "utf8");
+  const context = {};
+  vm.runInNewContext(patchText(source).text.match(/class Y\{.*?globalThis\.__puiTestSession=Y;/s)[0], context);
+  const session = new context.__puiTestSession("goal");
+  session.extensionCommandCandidates = () => [];
+  const route = (message, mode = "none") => session.route({ message }, { Ai: () => mode });
+  assert.equal(route("/goal start", "wait"), "none");
+  session.mcpHost = {};
+  for (const message of ["/goal start", "/goal --tokens 300 task", "/goal edit new\ntask", "/goal resume ", "/goal statuscheck"]) {
+    assert.equal(route(message), "wait", message);
+  }
+  for (const message of ["/goal", "/goal   ", "/goal status", "/goal pause", "/goal stop", "/goal clear", "/goal edit", "/goal resume extra", "/goals task", "/other", null]) {
+    assert.equal(route(message), "none", message);
+  }
+  assert.equal(route("/goal status", "wait"), "wait");
+  assert.equal(route("/mcp", "register"), "register");
+  session.inner.isStreaming = true;
+  assert.equal(route("/goal start", "wait"), "none");
+  assert.equal(patchText(source.replace("E.Ai", "E.other")).reason, "anchor-missing");
+});
 
 test("patched Pi Web sessions stay active only while their own background tasks run", (t) => {
   const root = fixture(t);
@@ -35,6 +58,12 @@ test("patched Pi Web sessions stay active only while their own background tasks 
   const Session = context.globalThis.__puiTestSession;
   const first = new Session("session-a");
   const second = new Session("session-b");
+  first.manualCompactionWork.add("pending");
+  assert.equal(first.isRunning(), true);
+  first.manualCompactionWork.clear();
+  first.shellRunning = true;
+  assert.equal(first.isRunning(), true);
+  first.shellRunning = false;
   assert.equal(first.isRunning(), false);
   context.globalThis[Symbol.for(BACKGROUND_ACTIVITY_SYMBOL)] = new Map([
     ["session-a", () => true],
@@ -51,7 +80,7 @@ test("patch installs a versioned broker sidecar and exact owned transform", (t) 
   const patch = require("../lib/pui-session-communication-patch.js");
   assert.equal(patch.apply(repoRoot, root).ok, true);
   assert.equal(patch.verify(repoRoot, root).ok, true);
-  assert.match(fs.readFileSync(path.join(root, ".next", "server", "chunks", "6429.js"), "utf8"), /pui-session-communication:broker-v2/);
+  assert.match(fs.readFileSync(path.join(root, ".next", "server", "chunks", "6429.js"), "utf8"), /pui-session-communication:broker-v4/);
   assert.equal(fs.readFileSync(path.join(root, ".next", "server", "pui-session-broker.cjs"), "utf8"), fs.readFileSync(path.join(repoRoot, "assets", "pui-session-broker.cjs"), "utf8"));
 });
 
@@ -63,8 +92,8 @@ test("apply migrates an intact prior broker patch to the idle-aware revision", (
   const sidecarFile = path.join(root, ".next", "server", "pui-session-broker.cjs");
   const manifestFile = path.join(root, ".next", "server", ".pui-session-communication.json");
   const original = fs.readFileSync(chunk, "utf8");
-  const endToken = "d()}catch(a){d(a)}})},71069:";
-  const end = original.indexOf(endToken, original.indexOf("async function P(a,b,c,d={}){"));
+  const endToken = "d()}catch(a){d(a)}})},57815:";
+  const end = original.indexOf(endToken, original.indexOf("async function ah(a,b,c,d={}){"));
   const legacyInjection = '/* pui-session-communication:broker-v1 */require("../pui-session-broker.cjs").install({SessionManager:e.SessionManager,getSession:I,startSession:P,listActive:K,pathExists:h.existsSync,realpath:G,randomUUID:g.randomUUID,invalidate:n.mD});';
   const legacy = original.slice(0, end) + legacyInjection + original.slice(end);
   const sidecar = fs.readFileSync(path.join(repoRoot, "assets", "pui-session-broker.cjs"), "utf8");
@@ -75,7 +104,7 @@ test("apply migrates an intact prior broker patch to the idle-aware revision", (
 
   assert.equal(patch.apply(repoRoot, root).action, "updated");
   assert.equal(patch.verify(repoRoot, root).ok, true);
-  assert.match(fs.readFileSync(chunk, "utf8"), /pui-session-communication:broker-v2/);
+  assert.match(fs.readFileSync(chunk, "utf8"), /pui-session-communication:broker-v4/);
 });
 
 test("patch is idempotent, detects drift, and only restores intact ownership", (t) => {
@@ -187,7 +216,7 @@ test("patch rejects wrong package versions and changed anchors", (t) => {
   const patch = require("../lib/pui-session-communication-patch.js");
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agegr/pi-web", version: "0.8.12" }));
   assert.equal(patch.apply(repoRoot, root).reason, "version-mismatch");
-  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agegr/pi-web", version: "0.8.11" }));
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agegr/pi-web", version: "0.22.2" }));
   fs.writeFileSync(path.join(root, ".next", "server", "chunks", "6429.js"), "changed");
   assert.equal(patch.apply(repoRoot, root).reason, "anchor-missing");
 });

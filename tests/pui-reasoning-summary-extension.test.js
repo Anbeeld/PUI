@@ -38,6 +38,20 @@ const baseConfig = {
   },
 };
 
+test("shipped modes leave provider summaries untouched for all former detailed defaults", async (t) => {
+  const { registerPuiReasoningSummary } = await loadCore();
+  const pi = fakePi();
+  registerPuiReasoningSummary(pi, { configPath: writeConfig(t, require("../stack.json").reasoningSummaries) });
+  for (const id of ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]) {
+    const payload = { model: id, reasoning: { effort: "high", summary: "concise" } };
+    const result = await pi.handler("before_provider_request")({ payload }, {
+      model: { api: "openai-responses", provider: "openai", id },
+    });
+    assert.equal(result, undefined);
+    assert.deepEqual(payload.reasoning, { effort: "high", summary: "concise" });
+  }
+});
+
 for (const api of ["openai-responses", "azure-openai-responses", "openai-codex-responses"]) {
   test(`${api} applies the configured summary mode`, async (t) => {
     const { registerPuiReasoningSummary } = await loadCore();

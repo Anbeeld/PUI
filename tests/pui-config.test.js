@@ -17,6 +17,7 @@ const {
   ownedFieldsMatchAtPath,
   configCandidatePaths,
   resolveConfigPath,
+  resolveWebConfigPath,
   readJsonSafe,
   backupFile,
   writeJson,
@@ -90,11 +91,22 @@ test("validateModelPolicyConfig accepts provider-grouped capabilities and reject
   assert.equal(validateModelPolicyConfig({ schemaVersion: 1, providers: {
     anthropic: { models: [{ id: "claude-x", tools: { allow: ["read"] } }] },
   } }).ok, true);
+  assert.equal(validateModelPolicyConfig({ schemaVersion: 1, providers: {
+    Local: { models: [{ id: "qwen", skills: { deny: ["orchestrator", "worker"] } }] },
+  } }).ok, true);
+  assert.equal(validateModelPolicyConfig({ schemaVersion: 1, providers: {
+    Local: { models: [{ id: "qwen", tools: { deny: ["subagent"] }, skills: { allow: ["code-review"] } }] },
+  } }).ok, true);
   for (const value of [
     { schemaVersion: 2, providers: {} },
     { schemaVersion: 1, providers: [] },
+    { schemaVersion: 1, providers: { openai: { models: [{ id: "gpt-x" }] } } },
     { schemaVersion: 1, providers: { openai: { models: [{ id: "gpt-x", tools: { allow: [], deny: [] } }] } } },
     { schemaVersion: 1, providers: { openai: { models: [{ id: "gpt-x", tools: { deny: [" bad"] } }] } } },
+    { schemaVersion: 1, providers: { openai: { models: [{ id: "gpt-x", skills: { allow: [], deny: [] } }] } } },
+    { schemaVersion: 1, providers: { openai: { models: [{ id: "gpt-x", skills: { deny: [" bad"] } }] } } },
+    { schemaVersion: 1, providers: { openai: { models: [{ id: "gpt-x", skills: { allow: ["a", "a"] } }] } } },
+    { schemaVersion: 1, providers: { openai: { models: [{ id: "gpt-x", extra: {} }] } } },
   ]) assert.equal(validateModelPolicyConfig(value).ok, false, JSON.stringify(value));
 });
 
@@ -261,6 +273,36 @@ test("configCandidatePaths includes XDG and legacy paths for ownership cleanup",
   );
 });
 
+test("web config resolution follows pi-web-access 0.48 precedence for fresh and existing profiles", () => {
+  const home = tmpdir();
+  const legacy = path.join(home, ".pi", "web-search.json");
+  const agent = path.join(home, ".pi", "agent", "web-search.json");
+  const xdg = path.join(home, "xdg", "pi", "web-search.json");
+  const explicit = path.join(home, "custom agent", "web-search.json");
+  const env = {};
+  const { piWebAccess, piAgentDir } = require("../stack.json").configPaths;
+  const resolve = () => resolveWebConfigPath(piWebAccess, piAgentDir, { home, env });
+  assert.equal(resolve(), agent);
+  env.XDG_CONFIG_HOME = path.join(home, "xdg");
+  assert.equal(resolve(), xdg);
+  writeJson(legacy, {});
+  assert.equal(resolve(), legacy);
+  delete env.XDG_CONFIG_HOME;
+  assert.equal(resolve(), legacy);
+  writeJson(agent, {});
+  assert.equal(resolve(), agent);
+  env.XDG_CONFIG_HOME = path.join(home, "xdg");
+  assert.equal(resolve(), legacy);
+  writeJson(xdg, {});
+  assert.equal(resolve(), xdg);
+  env.PI_CODING_AGENT_DIR = path.dirname(explicit);
+  assert.equal(resolve(), explicit);
+  assert.equal(execFileSync(process.execPath, [LIB, "resolve-web-config-path", piWebAccess, piAgentDir],
+    { encoding: "utf8", env: { ...process.env, ...env } }).trim(), explicit);
+  env.PI_CODING_AGENT_DIR = "relative";
+  assert.throws(resolve, /absolute/);
+});
+
 test("resolveConfigPath uses an existing absolute XDG file and otherwise falls back", () => {
   assert.equal(
     resolveConfigPath("~/.config/rpiv-ask-user-question/config.json", "rpiv-ask-user-question/config.json", {
@@ -354,9 +396,11 @@ test("backupFile returns null backup for missing", () => {
 });
 
 // ---------- packageToken ----------
-test("packageToken extracts package, skipping flags and flag values", () => {
+test("packageToken extracts the first package after npx confirmation flags", () => {
   assert.equal(packageToken(["-y", "@playwright/mcp@latest", "--headless", "--browser", "chrome"]), "@playwright/mcp");
   assert.equal(packageToken(["-y", "@playwright/mcp"]), "@playwright/mcp");
+  assert.equal(packageToken(["-y", "other-server", "@playwright/mcp"]), "other-server");
+  assert.equal(packageToken(["--package", "@playwright/mcp", "other"]), null);
   assert.equal(packageToken(["--headless"]), null);
   assert.equal(packageToken(null), null);
 });
@@ -407,7 +451,7 @@ test("CLI set-server replaces managed direct tools and preserves unrelated MCP f
       playwright: {
         command: "npx",
         args: ["-y", "@playwright/mcp@0.0.79", "--headless", "--browser", "chrome"],
-        lifecycle: "lazy",
+        lifecycle: "eager",
         directTools: ["browser_navigate", "browser_evaluate"],
         env: { USER_SETTING: "preserved" },
       },
@@ -432,6 +476,7 @@ test("CLI set-server replaces managed direct tools and preserves unrelated MCP f
   assert.equal(res.exit, 0);
   const out = rj(d, "mcp.json");
   assert.deepEqual(out.mcpServers.playwright.directTools, directTools);
+  assert.equal(out.mcpServers.playwright.lifecycle, "lazy");
   assert.deepEqual(out.mcpServers.playwright.env, { USER_SETTING: "preserved" });
   assert.deepEqual(out.mcpServers.other, { command: "other" });
   assert.equal(out.settings.disableProxyTool, false);
@@ -626,13 +671,190 @@ test("CLI validate missing exits 0", () => {
   assert.equal(res.exit, 0);
 });
 
-test("CLI remove-server", () => {
+function mcpFixture() {
+  const d = tmpdir();
+  const files = ["native.json", "shared.json", "settings.json"].map(name => path.join(d, name));
+  const { serverName, ...managed } = require("../stack.json").mcp;
+  const old = {
+    command: "npx", args: ["-y", "@playwright/mcp@0.0.79", "--headless", "--browser", "chrome"],
+    lifecycle: "lazy", directTools: ["browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_wait_for", "browser_take_screenshot"],
+  };
+  return { d, files, old, managed, run: cmd => runCli([cmd, ...files]) };
+}
+
+test("CLI upgrades both previous Playwright shapes, then removes only the current shape", () => {
+  for (const version of ["0.0.79", "0.0.87"]) {
+    const { d, files, old, managed, run } = mcpFixture();
+    old.args[1] = "@playwright/mcp@" + version;
+    const keep = { command: "y" };
+    const shared = { mcpServers: { playwright: old, keep }, settings: { mcpFooterStatus: "off", keep: true } };
+    const native = { mcpServers: { keep }, custom: true };
+    const settings = { extensions: ["+builtin:mcp"] };
+    const originals = [native, shared, settings].map(obj => JSON.stringify(obj));
+    files.forEach((f, i) => fs.writeFileSync(f, originals[i]));
+    assert.equal(run("preflight-mcp").exit, 0);
+    assert.notEqual(run("verify-mcp").exit, 0);
+    assert.equal(fs.readdirSync(d).length, 3);
+    assert.equal(run("apply-mcp").exit, 0);
+    assert.equal(run("verify-mcp").exit, 0);
+    assert.equal(run("apply-mcp").exit, 0);
+    assert.deepEqual(rj(d, "native.json"), { ...native, mcpServers: { keep, playwright: managed } });
+    assert.deepEqual(rj(d, "shared.json"), { ...shared, mcpServers: { keep } });
+    assert.equal(fs.readFileSync(files[2], "utf8"), originals[2]);
+    for (const contents of originals.slice(0, 2)) {
+      assert.ok(fs.readdirSync(d).some(name => name.includes(".pui-backup-") && fs.readFileSync(path.join(d,name),"utf8") === contents));
+    }
+    assert.equal(runCli(["remove-server", files[0], "playwright"]).exit, 0);
+    assert.deepEqual(rj(d, "native.json"), native);
+  }
+});
+
+test("native MCP fresh install touches only the native file", () => {
+  const { d, managed, run } = mcpFixture();
+  assert.equal(run("apply-mcp").exit, 0);
+  assert.deepEqual(fs.readdirSync(d), ["native.json"]);
+  assert.deepEqual(rj(d, "native.json"), { mcpServers: { playwright: managed } });
+});
+
+test("MCP conflicts and explicit opt-outs stop before config changes", () => {
+  const { files, old, managed, run } = mcpFixture();
+  for (const [native = {}, shared = {}, settings = {}] of [
+    [{ mcpServers: { playwright: { ...managed, enabled: false } } }],
+    [{ mcpServers: { playwright: { ...managed, env: {} } } }],
+    [{ mcpServers: [] }], [{}, { mcpServers: null }],
+    [{}, { mcpServers: { playwright: { ...old, env: {} } } }],
+    [{}, { mcpServers: { other: { command: "other" } } }],
+    [{}, {}, { extensions: ["-builtin:mcp"] }],
+    [{}, {}, { extensions: ["!builtin:*"] }],
+    [{}, {}, { extensions: ["node_modules/pi-mcp-adapter/index.ts"] }],
+    [{}, {}, { packages: [{ source: "npm:pi-mcp-adapter@7.0.1" }] }],
+    [{}, {}, { packages: ["npm:pi-mcp-adapter@latest"] }],
+    [{}, {}, { packages: ["npm:pi-mcp-adapter"] }],
+  ]) {
+    const contents = [native, shared, settings].map(obj => JSON.stringify(obj));
+    files.forEach((f, i) => fs.writeFileSync(f, contents[i]));
+    assert.notEqual(run("preflight-mcp").exit, 0);
+    assert.notEqual(run("apply-mcp").exit, 0);
+    files.forEach((f, i) => assert.equal(fs.readFileSync(f, "utf8"), contents[i]));
+  }
+});
+
+test("native MCP honors normalized Pi extension overrides and precedence", () => {
+  const { files, run } = mcpFixture();
+  for (const prefix of ["./", ".\\"]) {
+    const name = prefix + "builtin:mcp";
+    fs.writeFileSync(files[2], JSON.stringify({ extensions: ["!builtin:*", "+" + name] }));
+    assert.equal(run("preflight-mcp").exit, 0);
+    fs.writeFileSync(files[2], JSON.stringify({ extensions: ["-" + name, "+builtin:mcp"] }));
+    assert.notEqual(run("preflight-mcp").exit, 0);
+  }
+});
+
+test("adapter retirement requires a complete shared entry and verification rejects leftovers", () => {
+  const { files, old, run } = mcpFixture();
+  assert.equal(run("apply-mcp").exit, 0);
+  for (const spec of ["npm:pi-mcp-adapter@2.29.0", "npm:pi-mcp-adapter@7.0.1", "npm:pi-mcp-adapter"]) {
+    fs.writeFileSync(files[1], "{}");
+    fs.writeFileSync(files[2], JSON.stringify({ packages: [spec] }));
+    assert.notEqual(run("preflight-mcp").exit, 0);
+    assert.notEqual(run("verify-mcp").exit, 0);
+    fs.writeFileSync(files[1], JSON.stringify({ mcpServers: { playwright: old } }));
+    assert.equal(run("preflight-mcp").exit, 0);
+    assert.notEqual(run("apply-mcp").exit, 0);
+  }
+  fs.writeFileSync(files[2], "{}");
+  assert.equal(run("apply-mcp").exit, 0);
+  assert.equal(run("preflight-mcp").exit, 0);
+  assert.equal(run("verify-mcp").exit, 0);
+});
+
+test("MCP backups refuse sensitive data before copying any config", () => {
+  const { files, d, run } = mcpFixture();
+  fs.writeFileSync(files[0], "{}");
+  fs.writeFileSync(files[1], "{}");
+  const { piPackages, defaultTools } = require("../stack.json");
+  const settings = { packages: piPackages, defaultTools, compaction: { reserveTokens: 12000 }, thinkingBudgets: { low: 1024 } };
+  fs.writeFileSync(files[2], JSON.stringify(settings));
+  const { assertSafeMcpBackup } = require("../lib/pui-config.js");
+  assert.equal(run("preflight-mcp").exit, 0);
+  for (const value of [
+    { env: { GITHUB_TOKEN: "synthetic" } }, { headers: { Authorization: "synthetic" } },
+    { apiKey: "synthetic" }, { url: "https://user:synthetic@example.invalid" },
+    { args: ["--password", "synthetic"] }, { custom: "Bearer synthetic" }, '{"client_secret":"synthetic"',
+  ]) {
+    fs.writeFileSync(files[2], typeof value === "string" ? value : JSON.stringify(value));
+    for (const cmd of ["preflight-mcp", "apply-mcp"]) {
+      const res = run(cmd);
+      assert.notEqual(res.exit, 0);
+      assert.doesNotMatch(res.out, /synthetic/);
+    }
+    assert.equal(fs.readdirSync(d).length, 3);
+  }
+  assert.deepEqual(assertSafeMcpBackup(files[0]), Buffer.from("{}"));
+  assert.equal(assertSafeMcpBackup(path.join(d, "absent")), null);
+});
+
+for (const [name, value] of [
+  ["cloud credentials", { env: { AWS_SECRET_ACCESS_KEY: "synthetic" } }],
+  ["URI key", { url: "https://example.invalid/mcp?key=synthetic" }],
+  ["encoded URI key", { url: "https://example.invalid/mcp?mode=a&%6Bey=synthetic" }],
+  ["access key ID", { env: { AWS_ACCESS_KEY_ID: "synthetic" } }],
+]) {
+  test("MCP backup rejects " + name + " before copying any file", () => {
+    const { files, d, run } = mcpFixture();
+    fs.writeFileSync(files[0], "{}");
+    fs.writeFileSync(files[1], JSON.stringify({ mcpServers: { shared: value } }));
+    for (const res of [runCli(["assert-safe-mcp-backup", ...files]), run("preflight-mcp"), run("apply-mcp")]) {
+      assert.notEqual(res.exit, 0);
+      assert.match(res.out, /possible credentials/);
+      assert.doesNotMatch(res.out, /synthetic/);
+    }
+    assert.equal(fs.readdirSync(d).length, 2);
+  });
+}
+
+test("MCP backup rejects linked files, linked parents and nonregular files", () => {
+  const { d, files, run } = mcpFixture();
+  fs.writeFileSync(files[0], "{}");
+  const linked = path.join(tmpdir(), "linked");
+  fs.symlinkSync(d, linked, process.platform === "win32" ? "junction" : "dir");
+  assert.notEqual(runCli(["preflight-mcp", path.join(linked, "native.json"), ...files.slice(1)]).exit, 0);
+  fs.linkSync(files[0], path.join(d, "hardlink"));
+  assert.notEqual(run("preflight-mcp").exit, 0);
+  assert.notEqual(run("apply-mcp").exit, 0);
+  assert.equal(fs.readdirSync(d).length, 2);
+  assert.notEqual(runCli(["assert-safe-mcp-backup", d]).exit, 0);
+});
+
+test("invalid MCP JSON backed up without exposing content or mutating either file", () => {
+  const { d, files, run } = mcpFixture();
+  fs.writeFileSync(files[1], "invalid-content");
+  const res = run("apply-mcp");
+  assert.notEqual(res.exit, 0);
+  assert.doesNotMatch(res.out, /invalid-content/);
+  assert.equal(fs.existsSync(files[0]), false);
+  assert.equal(fs.readFileSync(files[1], "utf8"), "invalid-content");
+  assert.ok(fs.readdirSync(d).some(name => name.includes(".pui-backup-")));
+});
+
+test("CLI refuses edited Playwright removals, malformed configs and unrelated npx commands", () => {
   const d = tmpdir(); const f = path.join(d, "mcp.json");
-  w(d, "mcp.json", JSON.stringify({ mcpServers: { playwright: { command: "npx" }, keep: { command: "y" } } }));
-  runCli(["remove-server", f, "playwright"]);
-  const out = rj(d, "mcp.json");
-  assert.equal(out.mcpServers.playwright, undefined);
-  assert.deepEqual(out.mcpServers.keep, { command: "y" });
+  const { serverName, ...def } = require("../stack.json").mcp;
+  const { command } = def;
+  for (const playwright of [{ ...def, env: {} }, { command }, { ...def, args: ["unrelated"] },
+    { ...def, args: ["-y", "some-other-server", "@playwright/mcp"] },
+    { ...def, args: ["--package", "@playwright/mcp", "some-other-server"] }]) {
+    const contents = JSON.stringify({ mcpServers: { playwright } });
+    w(d, "mcp.json", contents);
+    assert.equal(runCli(["remove-server", f, "playwright"]).exit, 2);
+    if (!playwright.env) assert.equal(runCli(["set-server", f, "playwright", JSON.stringify(def)]).exit, 2);
+    assert.equal(fs.readFileSync(f, "utf8"), contents);
+  }
+  for (const invalid of ["{", '{"mcpServers":[]}']) {
+    w(d, "mcp.json", invalid);
+    assert.notEqual(runCli(["set-server", f, "playwright", JSON.stringify(def)]).exit, 0);
+    assert.equal(fs.readFileSync(f, "utf8"), invalid);
+  }
 });
 
 test("CLI backup creates timestamped copy", () => {
@@ -784,10 +1006,18 @@ test("reasoning-summary config accepts only the versioned mode contract", () => 
 
 test("reasoning-summary config is created only when missing", () => {
   const d = tmpdir(); const f = path.join(d, "reasoning-summaries.json");
-  const defaults = { "gpt-5.6-sol": "detailed", "gpt-5.6-terra": "detailed", "gpt-5.6-luna": "detailed" };
+  const defaults = require("../stack.json").reasoningSummaries.modelModes;
   const first = runCli(["ensure-reasoning-summary-modes", f, JSON.stringify(defaults)]);
   assert.equal(first.exit, 0, first.out);
-  assert.deepEqual(rj(d, "reasoning-summaries.json"), { schemaVersion: 1, modelModes: defaults });
+  assert.deepEqual(rj(d, "reasoning-summaries.json"), { schemaVersion: 1, modelModes: {} });
+
+  const legacy = JSON.stringify({ schemaVersion: 1, modelModes: {
+    "gpt-5.6-sol": "detailed", "gpt-5.6-terra": "detailed", "gpt-5.6-luna": "detailed",
+  } }, null, 2) + "\n";
+  fs.writeFileSync(f, legacy);
+  const upgrade = runCli(["ensure-reasoning-summary-modes", f, JSON.stringify(defaults)]);
+  assert.equal(upgrade.exit, 0, upgrade.out);
+  assert.equal(fs.readFileSync(f, "utf8"), legacy);
 
   const exact = '{\n  "schemaVersion": 1,\n  "modelModes": {\n    "gpt-5.6-sol": "none"\n  },\n  "userField": true\n}\n';
   fs.writeFileSync(f, exact);

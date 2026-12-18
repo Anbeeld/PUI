@@ -19,7 +19,7 @@ function fakeRoot({ loadable = true, nested = false } = {}) {
     const backgroundDir = path.join(root, "node_modules", "@99percentpeople", "pi-background-tasks");
     fs.writeFileSync(
       path.join(backgroundDir, "package.json"),
-      JSON.stringify({ name: "@99percentpeople/pi-background-tasks", version: "2.1.1" }),
+      JSON.stringify({ name: "@99percentpeople/pi-background-tasks", version: "2.2.0" }),
     );
   }
   fs.writeFileSync(
@@ -104,6 +104,63 @@ test("ensure re-verifies node-pty after a successful rebuild", () => {
   assert.equal(calls.length, 2);
 });
 
+for (const [status, loadable] of [[0, true], [1, true], [0, false]]) {
+  test(`npm without approve-scripts requires a successful scoped rebuild and reload (status ${status}, loadable ${loadable})`, () => {
+    const root = fakeRoot({ loadable: false });
+    const calls = [];
+    const result = ensure(root, (_command, args) => {
+      calls.push(args.slice(-4));
+      if (args.includes("approve-scripts")) {
+        return { status: 1, stdout: 'Unknown command: "approve-scripts"\r\n\r\nTo see a list of supported npm commands, run:\r\n  npm help\r\n' };
+      }
+      if (loadable) fs.writeFileSync(path.join(nodePtyDir(root), "index.js"), "module.exports = {};\n");
+      return { status };
+    });
+    assert.deepEqual(calls, [
+      ["approve-scripts", "node-pty", "--prefix", root],
+      ["rebuild", "node-pty", "--prefix", root],
+    ]);
+    assert.equal(result.ok, status === 0 && loadable);
+    if (!result.ok) assert.equal(result.rebuildStatus, status);
+  });
+}
+
+test("approval failures other than the exact npm unknown-command diagnostic stop recovery", () => {
+  const root = fakeRoot({ loadable: false });
+  for (const failure of [
+    { status: 1, stdout: 'Unknown command: "other"' },
+    { status: 1, stderr: 'npm error Unknown command: "approve-scripts"' },
+    { status: null, error: new Error("spawn failed") },
+  ]) {
+    const result = ensure(root, (_command, args) => {
+      assert.ok(args.includes("approve-scripts"));
+      return failure;
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.rebuildStatus, null);
+  }
+});
+
+for (const [approval, rebuild] of [[1, 0], [0, 1]]) {
+  test(`ensure propagates npm failure even if node-pty loads (approval ${approval}, rebuild ${rebuild})`, () => {
+    const root = fakeRoot({ loadable: false });
+    const calls = [];
+    const runner = (command, args) => {
+      const approving = args.includes("approve-scripts");
+      calls.push(approving ? "approve-scripts" : "rebuild");
+      fs.writeFileSync(path.join(nodePtyDir(root), "index.js"), "module.exports = { spawn() {} };\n");
+      return { status: approving ? approval : rebuild };
+    };
+    const result = ensure(root, runner);
+    assert.equal(verify(root).ok, true);
+    assert.equal(result.ok, false);
+    assert.equal(result.approvalStatus, approval);
+    assert.equal(result.rebuildStatus, approval ? null : rebuild);
+    assert.deepEqual(calls, approval ? ["approve-scripts"] : ["approve-scripts", "rebuild"]);
+    assert.match(result.reason, approval ? /approve-scripts/ : /rebuild/);
+  });
+}
+
 test("verify reports failure when node-pty is not installed", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-native-"));
   const r = verify(root);
@@ -132,7 +189,7 @@ test("ensure reports an actionable failure when approval or rebuild cannot resto
   const runner = () => ({ status: 1, stdout: "", stderr: "rebuild failed" });
   const r = ensure(root, runner);
   assert.equal(r.ok, false);
-  assert.equal(r.reason, "node-pty native binding missing");
+  assert.equal(r.reason, "npm approve-scripts node-pty failed");
   assert.match(r.hint, /build tools/);
   assert.match(r.hint, /PUI install or update entry point/);
   assert.equal(r.platform, platformTag());
@@ -141,4 +198,10 @@ test("ensure reports an actionable failure when approval or rebuild cannot resto
 test("default paths point at the pi agent npm root", () => {
   assert.equal(piAgentNpmRoot(), path.join(os.homedir(), ".pi", "agent", "npm"));
   assert.equal(nodePtyDir(), path.join(os.homedir(), ".pi", "agent", "npm", "node_modules", "node-pty"));
+});
+test("native checks cannot resolve a different profile from a parent npm tree", () => {
+  const root = fakeRoot({ nested: true });
+  const profile = path.join(root, "child");
+  fs.mkdirSync(profile);
+  assert.equal(verify(profile).ok, false);
 });

@@ -1,13 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-
-interface TypeApi {
-  Object(properties: Record<string, unknown>, options?: Record<string, unknown>): unknown;
-  String(options?: Record<string, unknown>): unknown;
-  Number(options?: Record<string, unknown>): unknown;
-  Optional(schema: unknown): unknown;
-  Union(schemas: unknown[]): unknown;
-  Literal(value: string): unknown;
-}
+import type { Type as TypeBox } from "typebox";
 
 interface Broker {
   version: number;
@@ -24,20 +16,8 @@ const GUIDANCE = "Supply model or effort only when the user explicitly requested
 const PEER_COST_GUIDANCE = "Peer sessions can recursively use these tools; avoid loops and unnecessary fan-out because each triggered turn can incur model cost.";
 const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-function fallbackType(): TypeApi {
-  const api: TypeApi = {
-    Object: (properties, options = {}) => ({ type: "object", properties, ...options }),
-    String: (options = {}) => ({ type: "string", ...options }),
-    Number: (options = {}) => ({ type: "number", ...options }),
-    Optional: (schema) => schema,
-    Union: (schemas) => ({ anyOf: schemas }),
-    Literal: (value) => ({ const: value }),
-  };
-  return api;
-}
-
 function text(value: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
+  return { details: undefined, content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
 }
 
 function source(ctx: ExtensionContext, toolCallId: string) {
@@ -47,11 +27,11 @@ function source(ctx: ExtensionContext, toolCallId: string) {
 
 export function registerPuiSessionCommunication(
   pi: SessionPi,
-  options: { broker?: Broker; Type?: TypeApi } = {},
+  options: { broker?: Broker; Type: typeof TypeBox },
 ): void {
   const broker = options.broker ?? (globalThis as Record<symbol, unknown>)[Symbol.for("pui.session-broker.v1")] as Broker | undefined;
   if (!broker || broker.version !== 1) return;
-  const Type = options.Type ?? fallbackType();
+  const Type = options.Type;
   const effort = Type.Optional(Type.Union(EFFORTS.map((value) => Type.Literal(value))));
   const model = Type.Optional(Type.String({ description: "Explicit model override as provider/modelId or a fuzzy selector. Omit unless the user explicitly requested it." }));
 

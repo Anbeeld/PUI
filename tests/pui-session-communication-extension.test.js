@@ -6,6 +6,18 @@ const { pathToFileURL } = require("node:url");
 const repoRoot = path.resolve(__dirname, "..");
 const coreUrl = pathToFileURL(path.join(repoRoot, "extensions", "pui-session-communication", "core.ts")).href;
 
+function fallbackType() {
+  const api = {
+    Object: (properties, options = {}) => ({ type: "object", properties, ...options }),
+    String: (options = {}) => ({ type: "string", ...options }),
+    Number: (options = {}) => ({ type: "number", ...options }),
+    Optional: (schema) => schema,
+    Union: (schemas) => ({ anyOf: schemas }),
+    Literal: (value) => ({ const: value }),
+  };
+  return api;
+}
+
 async function loadCore() {
   return import(`${coreUrl}?test=${Date.now()}-${Math.random()}`);
 }
@@ -43,7 +55,7 @@ test("entrypoint imports the TypeBox package shipped with Pi", () => {
 test("registers the five Pi Web collaboration tools", async () => {
   const { registerPuiSessionCommunication } = await loadCore();
   const pi = fakePi();
-  registerPuiSessionCommunication(pi, { broker: { version: 1 } });
+  registerPuiSessionCommunication(pi, { Type: fallbackType(), broker: { version: 1 } });
   assert.deepEqual([...pi.tools.keys()], [
     "session_list",
     "session_get",
@@ -57,7 +69,7 @@ test("does not register tools without the exact Pi Web broker", async () => {
   const { registerPuiSessionCommunication } = await loadCore();
   for (const broker of [undefined, {}, { version: 2 }]) {
     const pi = fakePi();
-    registerPuiSessionCommunication(pi, { broker });
+    registerPuiSessionCommunication(pi, { Type: fallbackType(), broker });
     assert.equal(pi.tools.size, 0);
   }
 });
@@ -74,7 +86,7 @@ test("forwards server-derived caller identity and omitted overrides", async () =
     abort: async (request) => (calls.push(["abort", request]), { aborted: true }),
   };
   const pi = fakePi();
-  registerPuiSessionCommunication(pi, { broker });
+  registerPuiSessionCommunication(pi, { Type: fallbackType(), broker });
   const ctx = context();
 
   text(await pi.tools.get("session_list").execute("call-list", {}, undefined, undefined, ctx));
@@ -113,7 +125,7 @@ test("forwards explicit fuzzy model and effort overrides without rewriting them"
     start: async (request) => (calls.push(request), { accepted: true, id: "new" }),
   };
   const pi = fakePi();
-  registerPuiSessionCommunication(pi, { broker });
+  registerPuiSessionCommunication(pi, { Type: fallbackType(), broker });
   const ctx = context();
 
   await pi.tools.get("session_send").execute("send", { id: "target", message: "Review", delivery: "follow_up", model: "luna", effort: "max" }, undefined, undefined, ctx);
@@ -129,7 +141,7 @@ test("forwards explicit fuzzy model and effort overrides without rewriting them"
 test("session_get defines its JSONL path field and null case precisely", async () => {
   const { registerPuiSessionCommunication } = await loadCore();
   const pi = fakePi();
-  registerPuiSessionCommunication(pi, { broker: { version: 1 } });
+  registerPuiSessionCommunication(pi, { Type: fallbackType(), broker: { version: 1 } });
   const tool = pi.tools.get("session_get");
 
   assert.match(tool.promptSnippet, /persisted JSONL session log/i);
@@ -143,7 +155,7 @@ test("session_get defines its JSONL path field and null case precisely", async (
 test("tool descriptions define result state and peer-run cost boundaries", async () => {
   const { registerPuiSessionCommunication } = await loadCore();
   const pi = fakePi();
-  registerPuiSessionCommunication(pi, { broker: { version: 1 } });
+  registerPuiSessionCommunication(pi, { Type: fallbackType(), broker: { version: 1 } });
 
   assert.match(pi.tools.get("session_list").description, /returns[\s\S]*projects[\s\S]*invalid[\s\S]*fail/i);
   assert.match(pi.tools.get("session_get").description, /unknown[\s\S]*non-unique[\s\S]*fail/i);
@@ -158,7 +170,7 @@ test("tool descriptions define result state and peer-run cost boundaries", async
 test("send and start require an explicit current-user request", async () => {
   const { registerPuiSessionCommunication } = await loadCore();
   const pi = fakePi();
-  registerPuiSessionCommunication(pi, { broker: { version: 1 } });
+  registerPuiSessionCommunication(pi, { Type: fallbackType(), broker: { version: 1 } });
 
   const send = pi.tools.get("session_send");
   assert.match(send.promptSnippet, /user-requested/i);
@@ -174,7 +186,7 @@ test("send and start require an explicit current-user request", async () => {
 test("tool guidance forbids inferred model and effort overrides", async () => {
   const { registerPuiSessionCommunication } = await loadCore();
   const pi = fakePi();
-  registerPuiSessionCommunication(pi, { broker: { version: 1 } });
+  registerPuiSessionCommunication(pi, { Type: fallbackType(), broker: { version: 1 } });
   for (const name of ["session_send", "session_start"]) {
     const tool = pi.tools.get(name);
     assert.match(tool.description, /only when the user explicitly requested/i);

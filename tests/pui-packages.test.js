@@ -13,17 +13,16 @@ test("PUI manages pi-goal and retires pi-vcc", () => {
     "https://github.com/narumiruna/pi-extensions/tree/main/packages/pi-goal",
   );
   assert.deepEqual(stack.piPackages, [
-    "npm:@gotgenes/pi-subagents@19.3.5",
-    "npm:pi-web-access@0.25.0",
-    "npm:pi-mcp-adapter@2.29.0",
-    "npm:@narumitw/pi-goal@0.54.3",
-    "npm:@narumitw/pi-accounts@0.49.11",
-    "npm:@narumitw/pi-usage@0.52.3",
-    "npm:@juicesharp/rpiv-ask-user-question@2.7.1",
-    "npm:pi-fff@0.1.12",
-    "npm:@99percentpeople/pi-background-tasks@2.1.1",
+    "npm:@gotgenes/pi-subagents@27.0.0",
+    "npm:pi-web-access@0.48.0",
+    "npm:@narumitw/pi-goal@0.58.2",
+    "npm:@narumitw/pi-accounts@0.54.13",
+    "npm:@narumitw/pi-usage@0.71.3",
+    "npm:@juicesharp/rpiv-ask-user-question@2.16.0",
+    "npm:pi-fff@0.1.14",
+    "npm:@99percentpeople/pi-background-tasks@2.2.0",
   ]);
-  assert.deepEqual(stack.retiredPiPackages, ["npm:@sting8k/pi-vcc"]);
+  assert.deepEqual(stack.retiredPiPackages, ["npm:@sting8k/pi-vcc", "npm:pi-mcp-adapter"]);
   assert.equal("compaction" in stack.upstream, false);
   assert.equal("piVcc" in stack.configPaths, false);
   assert.equal(stack.piPackages.some((spec) => /ogul|compaction/i.test(spec)), false);
@@ -32,7 +31,7 @@ test("PUI manages pi-goal and retires pi-vcc", () => {
 test("PUI owns subagent taxonomy, capabilities, completion delivery, model mapping, and reasoning inheritance", () => {
   assert.deepEqual(stack.subagentsPromptPatch, {
     schemaVersion: 1,
-    revision: 19,
+    revision: 21,
     packagePath: "node_modules/@gotgenes/pi-subagents",
     files: [
       "src/tools/agent-tool.ts",
@@ -49,10 +48,11 @@ test("PUI owns subagent taxonomy, capabilities, completion delivery, model mappi
       "src/lifecycle/concurrency-limiter.ts",
       "src/lifecycle/subagent-manager.ts",
       "src/lifecycle/subagent-session.ts",
-      "src/lifecycle/subagent-state.ts",
-      "src/observation/renderer.ts",
-      "src/tools/get-result-report.ts",
+      "src/lifecycle/subagent.ts",
+      "src/observation/outcome-delivery.ts",
+      "src/tools/result-renderer.ts",
       "src/tools/steer-tool.ts",
+      "src/lifecycle/create-subagent-session.ts",
     ],
     backupSuffix: ".pui-original",
     manifest: ".pui-subagents-prompt-manifest.json",
@@ -94,7 +94,7 @@ test("PUI owns subagent taxonomy, capabilities, completion delivery, model mappi
 test("PUI manages named OAuth accounts", () => {
   assert.deepEqual(stack.upstream.accounts, {
     npm: "@narumitw/pi-accounts",
-    version: "0.49.11",
+    version: "0.54.13",
     repository: "https://github.com/narumiruna/pi-extensions/tree/main/packages/pi-accounts",
   });
   for (const script of ["install.ps1", "install.sh", "doctor.ps1", "doctor.sh"]) {
@@ -106,7 +106,7 @@ test("PUI manages named OAuth accounts", () => {
 test("PUI manages usage tracking", () => {
   assert.deepEqual(stack.upstream.usage, {
     npm: "@narumitw/pi-usage",
-    version: "0.52.3",
+    version: "0.71.3",
     repository: "https://github.com/narumiruna/pi-extensions/tree/main/packages/pi-usage",
   });
   for (const script of ["install.ps1", "install.sh", "doctor.ps1", "doctor.sh"]) {
@@ -118,12 +118,12 @@ test("PUI manages usage tracking", () => {
 test("PUI manages structured questions and fuzzy file search", () => {
   assert.deepEqual(stack.upstream.askUserQuestion, {
     npm: "@juicesharp/rpiv-ask-user-question",
-    version: "2.7.1",
+    version: "2.16.0",
     repository: "https://github.com/juicesharp/rpiv-mono/tree/main/packages/rpiv-ask-user-question",
   });
   assert.deepEqual(stack.upstream.fuzzyFileFinder, {
     npm: "pi-fff",
-    version: "0.1.12",
+    version: "0.1.14",
     repository: "https://github.com/ShpetimA/pi-fff",
   });
   for (const script of ["install.ps1", "install.sh", "doctor.ps1", "doctor.sh"]) {
@@ -141,7 +141,7 @@ test("PUI manages compact structured-question guidance", () => {
   assert.deepEqual(stack.askUserQuestion, {
     configRelativePath: "rpiv-ask-user-question/config.json",
     guidance: {
-      description: "Ask structured questions and wait for a response. Use when requested, or for a material choice genuinely owned by the user and unresolved by the request or available context. Decide delegated technical judgments and low-risk reversible details without asking. Free-text input is automatic; do not author \"Other\", \"Type something.\", or \"Next\" options. If recommending an option, list it first and append \"(Recommended)\". Use preview only for single-select visual comparisons.",
+      description: "Ask structured questions and wait for a response. Use when requested, or for a material choice genuinely owned by the user and unresolved by the request or available context. Decide delegated technical judgments and low-risk reversible details without asking. Free-text input is automatic; do not author \"Other\", \"Type something.\", or \"Next\" options. If recommending an option, list it first and append \"(Recommended)\". For single-select visual comparisons only, put Markdown in options[].preview. It appears in a monospace pane and supports multiple lines.",
       promptSnippet: "Ask structured questions when requested or for unresolved material user-owned choices",
       promptGuidelines: [
         "When using ask_user_question, combine independent questions into one invocation, up to four questions per call; ask dependent questions only after earlier answers.",
@@ -209,52 +209,47 @@ test("managed packages are exact and lifecycle scripts do not roll them forward"
   }
 });
 
-test("PUI configures pi-goal for unlimited turns and a readable status line", () => {
+test("PUI configures pi-goal for unlimited turns with native behavior", () => {
   assert.equal(stack.configPaths.piGoal, "~/.pi/agent/pi-goal.json");
   for (const script of ["install.ps1", "install.sh", "update.ps1", "update.sh"]) {
     const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
     assert.match(content, /piGoal/, `${script}: piGoal config path`);
-    assert.match(content, /continuationLimits/, `${script}: continuationLimits reference`);
+    assert.match(content, /jget goal\)|\$Stack\.goal\s*\|/);
     assert.match(content, /pui-goal-patch\.js/, `${script}: pui-goal-patch.js invocation`);
-    assert.match(content, /automaticTurns/, `${script}: automaticTurns reference`);
+    assert.doesNotMatch(content, /"automaticTurns":/);
+    assert.deepEqual(stack.goal.continuationLimits, { automaticTurns: null, noProgressTurns: 3 });
   }
   for (const script of ["doctor.ps1", "doctor.sh"]) {
     const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
     assert.match(content, /piGoal/, `${script}: piGoal config path`);
-    assert.match(content, /pi-goal status patch/, `${script}: patch verification`);
+    assert.match(content, /verify-owned-fields[^\n]*continuationLimits/);
+    assert.doesNotMatch(content, /pi-goal status patch/);
+    assert.match(content, /pi-goal native behavior/, `${script}: legacy cleanup verification`);
   }
 });
 
-test("PUI hides the MCP footer status from the extension bar", () => {
-  assert.equal(stack.mcp.footerStatus, "off");
-  for (const script of ["install.ps1", "install.sh", "update.ps1", "update.sh"]) {
+test("PUI no longer configures or diagnoses the adapter footer", () => {
+  for (const script of ["install.ps1", "install.sh", "update.ps1", "update.sh", "doctor.ps1", "doctor.sh"]) {
     const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
-    assert.match(content, /mcp\.footerStatus/, `${script}: stack-owned footer status`);
-    assert.match(content, /mcpFooterStatus/, `${script}: mcpFooterStatus setting`);
-    assert.match(content, /merge-object/, `${script}: merge-object call`);
-  }
-  for (const script of ["doctor.ps1", "doctor.sh"]) {
-    const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
-    assert.match(content, /mcp\.footerStatus/, `${script}: stack-owned footer status`);
-    assert.match(content, /mcpFooterStatus/, `${script}: mcpFooterStatus check`);
+    assert.doesNotMatch(content, /mcp\.footerStatus|mcpFooterStatus|MCP footer status/, script);
   }
 });
 
 test("PUI manages background tasks, runtime isolation, idle activity, and PTY teardown", () => {
   assert.deepEqual(stack.upstream.backgroundTasks, {
     npm: "@99percentpeople/pi-background-tasks",
-    version: "2.1.1",
+    version: "2.2.0",
     repository: "https://github.com/99percentpeople/pi-extensions/tree/master/extensions/background-tasks",
   });
   assert.deepEqual(stack.backgroundTasksPromptPatch, {
     schemaVersion: 1,
-    revision: 3,
+    revision: 5,
     packagePath: "node_modules/@99percentpeople/pi-background-tasks",
     bundle: "index.min.js",
     backupSuffix: ".pui-original",
     manifestSuffix: ".pui-manifest.json",
   });
-  assert.equal(stack.piPackages.includes("npm:@99percentpeople/pi-background-tasks@2.1.1"), true);
+  assert.equal(stack.piPackages.includes("npm:@99percentpeople/pi-background-tasks@2.2.0"), true);
   assert.equal(fs.existsSync(path.join(repoRoot, "lib", "pui-background-tasks-patch.js")), true);
   for (const script of ["install.ps1", "install.sh", "update.ps1", "update.sh"]) {
     const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
@@ -295,15 +290,17 @@ test("PUI manages background tasks, runtime isolation, idle activity, and PTY te
   }
 });
 
-test("Playwright exposes six common tools directly and keeps proxy discovery enabled", () => {
-  assert.deepEqual(stack.mcp.directTools, [
+test("Playwright exposes six common tools directly and defers the rest", () => {
+  assert.equal(stack.mcp.exposure, "deferred");
+  assert.deepEqual(Object.keys(stack.mcp.toolExposure).sort(), [
     "browser_navigate",
     "browser_snapshot",
     "browser_click",
     "browser_type",
     "browser_wait_for",
     "browser_take_screenshot",
-  ]);
+  ].sort());
+  assert.ok(Object.values(stack.mcp.toolExposure).every(mode => mode === "direct"));
   assert.equal(Object.hasOwn(stack.mcp, "disableProxyTool"), false);
 });
 
@@ -329,11 +326,13 @@ test("install, update, and diagnostics migrate from pi-vcc to pi-goal", () => {
   }
 });
 
-test("full uninstall removes current and retired managed extensions", () => {
+test("full uninstall excludes a separately added adapter from retired package removal", () => {
   for (const script of ["uninstall.ps1", "uninstall.sh"]) {
     const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
     assert.match(content, /retiredPiPackages/);
     assert.match(content, /piPackages/);
+    assert.match(content, /npm:pi-mcp-adapter["'][^\n]*continue/, script);
+    assert.ok(content.indexOf("npm:pi-mcp-adapter") < content.search(/pi remove "?\$/), script);
   }
 });
 
@@ -375,14 +374,10 @@ test("PUI owns automatic session-title configuration and extension lifecycle", (
   }
 });
 
-test("PUI owns per-model Responses reasoning-summary modes", () => {
+test("PUI supports per-model Responses reasoning-summary modes without forcing defaults", () => {
   assert.deepEqual(stack.reasoningSummaries, {
     schemaVersion: 1,
-    modelModes: {
-      "gpt-5.6-sol": "detailed",
-      "gpt-5.6-terra": "detailed",
-      "gpt-5.6-luna": "detailed",
-    },
+    modelModes: {},
   });
   assert.equal(stack.configPaths.puiReasoningSummaries, "~/.config/pui/reasoning-summaries.json");
   assert.deepEqual(stack.reasoningSummaryExtension, {

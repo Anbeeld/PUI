@@ -265,3 +265,70 @@ test("apply fails when an existing service worker cannot be cache-busted", (t) =
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /service worker/i);
 });
+
+test("dynamic manifest and sidebar keep custom app names and use PUI as fallback", () => {
+  assert.equal(replaceBranding('process.env.PI_WEB_APP_NAME?.trim()||"Pi Web"'), 'process.env.PI_WEB_APP_NAME?.trim()||"PUI"');
+  assert.equal(replaceBranding('r?`${a??"0.0.0"}p${c??"0.0.0"}`:"Pi Web")'), 'r?`${a??"0.0.0"}p${c??"0.0.0"}`:"PUI")');
+});
+
+test("Web 0.22 tool summary honors references and upstream truncation", () => {
+  const source = '(function(a,b,c){let e=a=>{if(a.length<=120)return a;let b=a.charCodeAt(119);return a.slice(0,b>=55296&&b<=56319?119:120)};if("grep"===c||"find"===c){let b=g(a.pattern);return b}return a.name})';
+  const patched = replaceToolCallSummary(source);
+  const summary = vm.runInNewContext(patched);
+  assert.equal(summary({name:"foo",reference:["x","y"]}, null, "load_skill"), "foo: x, y");
+  assert.equal(summary({name:"foo",reference:"x"}, null, "load_skill"), "foo: x");
+  assert.equal(summary({name:"foo",reference:null}, null, "load_skill"), "foo");
+  assert.equal(summary({name:"foo",reference:undefined}, null, "load_skill"), "foo");
+  assert.equal(summary({name:"foo",reference:""}, null, "load_skill"), "foo");
+  assert.equal(summary({name:"foo",reference:[]}, null, "load_skill"), "foo");
+  assert.equal(summary({name:"foo",reference:["  ", null]}, null, "load_skill"), "foo");
+  assert.equal(summary({name:"foo",reference:"x"}, null, "another"), "foo");
+  assert.equal(replaceToolCallSummary(patched), patched);
+});
+
+test("legacy tool summary avoids trailing separator for empty or nullish references", () => {
+  const source = 'function sum(t){let n=Object.keys(t);return 0===n.length?"":"command"in t?String(t.command).slice(0,120):String(t[n[0]]).slice(0,120)}';
+  const patched = replaceToolCallSummary(source);
+  for (const reference of [null, undefined, "", [], ["  ", null]]) {
+    assert.equal(
+      vm.runInNewContext(`${patched}\nsum(${JSON.stringify({ name: "prompting", reference })});`),
+      "prompting",
+    );
+  }
+});
+
+test("apply brands login.html and login client chunks while versioning login references", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-branding-login-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const loginHtml = writeFixture(
+    root,
+    ".next/server/app/login.html",
+    '<title>Pi Web</title><meta name="description" content="Pi Web interface for the pi coding agent"/><meta name="application-name" content="Pi Web"/><meta name="apple-mobile-web-app-title" content="Pi Web"/><header><div><h1>Pi Web</h1><p>Sign in to continue</p></div></header><script src="/_next/static/chunks/app/login/page-loginhash.js"></script>',
+  );
+  const loginClient = writeFixture(
+    root,
+    ".next/static/chunks/app/login/page-loginhash.js",
+    'const h=(0,r.jsx)("h1",{children:"Pi Web"});',
+  );
+  const loginManifest = writeFixture(
+    root,
+    ".next/server/app/login/page_client-reference-manifest.js",
+    'globalThis.__RSC_MANIFEST={"/login/page":{entryJSFiles:{"app/login/page":["static/chunks/app/login/page-loginhash.js"]}}};',
+  );
+
+  applyBranding(root);
+
+  const brandedHtml = fs.readFileSync(loginHtml, "utf8");
+  assert.match(brandedHtml, /<h1>PUI<\/h1>/);
+  assert.match(brandedHtml, /<title>PUI<\/title>/);
+  assert.doesNotMatch(brandedHtml, /Pi Web/);
+  assert.equal(fs.readFileSync(loginClient, "utf8"), 'const h=(0,r.jsx)("h1",{children:"PUI"});');
+
+  const loginHash = crypto.createHash("sha256").update(fs.readFileSync(loginClient)).digest("hex").slice(0, 12);
+  const versioned = `page-loginhash.js?pui=${loginHash}`;
+  assert.ok(brandedHtml.includes(versioned));
+  assert.ok(fs.readFileSync(loginManifest, "utf8").includes(versioned));
+  assert.equal(fs.existsSync(`${loginHtml}.pui-original`), true);
+  assert.equal(fs.existsSync(`${loginClient}.pui-original`), true);
+});

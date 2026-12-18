@@ -9,6 +9,10 @@ param([switch]$ApplyStaged)
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ($env:PI_CODING_AGENT_DIR) {
+  & node (Join-Path $ScriptDir "lib\pui-config.js") assert-default-profile
+  if (-not $?) { exit 1 }
+}
 
 # npm's bulk-advisory audit POST stalls indefinitely on pi's large package tree;
 # every npm child (including the one inside `pi install`) inherits this setting.
@@ -25,6 +29,12 @@ function Wait-IfInteractive {
 $piWebStopped = $false
 $piWebHealthy = $false
 $piWebRecoveryAttempted = $false
+$packageSnapshot = $null
+$packageCommitted = $false
+$deferredIdle = $false
+$packagesMutated = $false
+$stopPhase = $false
+$stagedRun = $false
 
 try {
 
@@ -32,6 +42,8 @@ if (-not $ApplyStaged -and $env:PUI_APPLY_STAGED -ne "1") {
   & node (Join-Path $ScriptDir "lib\pui-updater.js") manual $ScriptDir
   exit $LASTEXITCODE
 }
+$stagedRun = $true
+Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY -ErrorAction SilentlyContinue
 function Assert-NoInjectedFailure([string]$Boundary) {
   if ($env:PUI_FAIL_AT -eq $Boundary) { throw "Injected update failure at $Boundary" }
 }
@@ -101,7 +113,7 @@ $Stack = Get-Content (Join-Path $ScriptDir "stack.json") -Raw | ConvertFrom-Json
 function Expand-Path($p) { if ($p -match '^~') { return (Join-Path $env:USERPROFILE ($p -replace '^~[\\/]?','')) }; return $p }
 $Lib = Join-Path $ScriptDir "lib\pui-config.js"
 $piAgentDir = Expand-Path $Stack.configPaths.piAgentDir
-$piWebAccess = Expand-Path $Stack.configPaths.piWebAccess
+$mcpNative = Expand-Path $Stack.configPaths.mcpNative
 $mcpShared = Expand-Path $Stack.configPaths.mcpShared
 $piSettings = Expand-Path $Stack.configPaths.piSettings
 $piFffFeatures = Expand-Path $Stack.configPaths.piFffFeatures
@@ -110,9 +122,9 @@ $puiSubagentsConfig = Expand-Path $Stack.configPaths.puiSubagents
 $puiReasoningSummaries = Expand-Path $Stack.configPaths.puiReasoningSummaries
 $puiSessionTitles = Expand-Path $Stack.configPaths.puiSessionTitles
 $puiModelPolicy = Expand-Path $Stack.configPaths.puiModelPolicy
-$askUserConfig = (& node $Lib "resolve-config-path" ([string]$Stack.configPaths.askUserQuestion) ([string]$Stack.askUserQuestion.configRelativePath) 2>&1 | Select-Object -Last 1).ToString().Trim()
-if ($LASTEXITCODE -ne 0) { Write-Host "  ask-user-question config path resolution failed" -ForegroundColor Red; exit 1 }
 
+& node $Lib "assert-safe-mcp-backup" $mcpNative $mcpShared $piSettings | Out-Null
+if ($LASTEXITCODE -ne 0) { exit 1 }
 # The installed transaction worker may predate this patch. Keep a target-script
 # snapshot so an introducing update can still restore these non-JSON artifacts.
 $skillLoaderExtension = Join-Path $ScriptDir "lib\pui-skill-loader-extension.js"
@@ -280,8 +292,12 @@ if ($reasoningSnapshotExit -ne 0) {
   exit 1
 }
 
+$packageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pui-packages-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $packageDir | Out-Null
+$packageSnapshot = $packageDir
 $backupFiles = @()
-foreach ($f in @($piWebAccess, $mcpShared, $piSettings, $piFffFeatures, $piGoalSettings, $askUserConfig, $puiSubagentsConfig, $puiReasoningSummaries, $puiSessionTitles, $puiModelPolicy) | Where-Object { Test-Path $_ }) {
+function Backup-PuiConfig($f) {
+  if (-not (Test-Path -LiteralPath $f)) { return }
   $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
   try {
     $bkOutput = & node $Lib "backup" $f 2>&1
@@ -290,8 +306,13 @@ foreach ($f in @($piWebAccess, $mcpShared, $piSettings, $piFffFeatures, $piGoalS
   if ($bkExit -ne 0) { Write-Host "  backup failed: $f — $($bkOutput -join ' ')" -ForegroundColor Red; exit 1 }
   $bk = ($bkOutput | Select-Object -Last 1).ToString().Trim()
   Write-Host "  backed up: $bk"
-  $backupFiles += $bk
+  $script:backupFiles += $bk
 }
+foreach ($f in @($mcpNative, $mcpShared, $piSettings, $piFffFeatures, $piGoalSettings, $puiSubagentsConfig, $puiReasoningSummaries, $puiSessionTitles, $puiModelPolicy)) {
+  Backup-PuiConfig $f
+}
+& node $Lib "preflight-mcp" $mcpNative $mcpShared $piSettings | Out-Null
+if ($LASTEXITCODE -ne 0) { exit 1 }
 if (Test-Path $puiReasoningSummaries) {
   $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
   try { & node $Lib "validate-reasoning-summary-modes" $puiReasoningSummaries 2>&1 | Out-Null; $reasoningSummaryPreflightExit = $LASTEXITCODE }
@@ -398,34 +419,93 @@ function Restore-PiWebAfterInterruptedUpdate {
   } finally { $ErrorActionPreference = $previousPreference }
 }
 
-if (@(Get-PiWebPid).Count -gt 0) {
-  try { $runningState = Invoke-RestMethod "$($Stack.piWeb.url)/api/agent/running" -TimeoutSec 3 -ErrorAction Stop }
-  catch { Write-Host "  could not verify Pi Web idle state; update aborted" -ForegroundColor Red; exit 1 }
-  if (-not $runningState.PSObject.Properties['runningSessionIds']) { Write-Host "  Pi Web returned an invalid activity response; update aborted" -ForegroundColor Red; exit 1 }
-  if (@($runningState.runningSessionIds).Count -gt 0) {
-    Write-Host "  active Pi Web sessions appeared; update deferred without stopping them" -ForegroundColor Yellow
-    exit 75
-  }
-}
-$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try {
-  # Parity with the Unix scripts: a registered autostart means this run owns
-  # restoring Pi Web, so arm recovery even when the process is already gone.
-  $piWebStopped = @(Get-PiWebPid).Count -gt 0 -or (Test-Path (Join-Path ([Environment]::GetFolderPath("Startup")) "pui-piweb.vbs"))
-  foreach ($pidToStop in @(Get-PiWebPid)) { Write-Host "  stopping running pi-web (PID $pidToStop)"; Stop-Process -Id $pidToStop -Force -ErrorAction SilentlyContinue }
-  if (-not (Wait-PiWebStopped)) {
-    Write-Host "  could not stop Pi Web before package mutation; update aborted" -ForegroundColor Red
-    exit 1
-  }
-} finally { $ErrorActionPreference = $prev }
-
-# The identity requirement belongs to the detached worker running the installed
-# extension; a staged release tree has no certified lib/manifest.json beside it.
 Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY -ErrorAction SilentlyContinue
-& node (Join-Path $ScriptDir "lib\pui-updater.js") standalone-busy
-if ($LASTEXITCODE -eq 75) { Write-Host "  standalone Pi became active; update deferred" -ForegroundColor Yellow; exit 75 }
-if ($LASTEXITCODE -ne 0) { Write-Host "  could not verify standalone Pi idle state" -ForegroundColor Red; exit 1 }
+do {
+  while ($true) {
+    & node (Join-Path $ScriptDir "lib\pui-updater.js") standalone-busy
+    if ($LASTEXITCODE -eq 75) {
+      if (-not $stopPhase -and $env:PUI_CAN_DEFER_IDLE -eq "1") {
+        $deferredIdle = $true
+        Write-Host "  standalone Pi became active; update deferred without stopping it" -ForegroundColor Yellow
+        exit 75
+      }
+      Start-Sleep -Seconds 2
+      continue
+    }
+    if ($LASTEXITCODE -ne 0) { Write-Host "  could not verify standalone Pi idle state" -ForegroundColor Red; exit 1 }
+    if (@(Get-PiWebPid).Count -eq 0) { break }
+    try { $runningState = Invoke-RestMethod "$($Stack.piWeb.url)/api/agent/running" -TimeoutSec 3 -ErrorAction Stop }
+    catch { Write-Host "  could not verify Pi Web idle state; update aborted" -ForegroundColor Red; exit 1 }
+    if ($null -eq $runningState) { Write-Host "  Pi Web returned an invalid activity response; update aborted" -ForegroundColor Red; exit 1 }
+    $activeChildren = $runningState.subagentsActiveSessionIds
+    if (-not $runningState.PSObject.Properties['subagentsActiveSessionIds']) {
+      $installedWeb = Join-Path (& npm root -g) "@agegr\pi-web\package.json"
+      if (Test-Path -LiteralPath $installedWeb) {
+        try { if ((Get-Content -LiteralPath $installedWeb -Raw | ConvertFrom-Json).version -eq "0.8.11") { $activeChildren = @() } } catch {}
+      }
+    }
+    if ($runningState.runningSessionIds -isnot [array] -or $activeChildren -isnot [array]) { Write-Host "  Pi Web returned an invalid activity response; update aborted" -ForegroundColor Red; exit 1 }
+    if ($runningState.runningSessionIds.Count -eq 0 -and $activeChildren.Count -eq 0) { break }
+    if (-not $stopPhase -and $env:PUI_CAN_DEFER_IDLE -eq "1") {
+      $deferredIdle = $true
+      Write-Host "  active Pi Web sessions appeared; update deferred without stopping them" -ForegroundColor Yellow
+      exit 75
+    }
+    # Legacy transaction workers interpret every failed script as a rollback.
+    Start-Sleep -Seconds 2
+  }
+  $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+  try {
+    $stopPhase = $true
+    # Parity with the Unix scripts: a registered autostart means this run owns
+    # restoring Pi Web, so arm recovery even when the process is already gone.
+    $piWebStopped = @(Get-PiWebPid).Count -gt 0 -or $piWebStopped -or (Test-Path (Join-Path ([Environment]::GetFolderPath("Startup")) "pui-piweb.vbs"))
+    foreach ($pidToStop in @(Get-PiWebPid)) { Write-Host "  stopping running pi-web (PID $pidToStop)"; Stop-Process -Id $pidToStop -Force -ErrorAction SilentlyContinue }
+    if (-not (Wait-PiWebStopped)) {
+      Write-Host "  could not stop Pi Web before package mutation; update aborted" -ForegroundColor Red
+      exit 1
+    }
+  } finally { $ErrorActionPreference = $prev }
 
+  # The identity requirement belongs to the detached worker running the installed
+  # extension; a staged release tree has no certified lib/manifest.json beside it.
+  Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY -ErrorAction SilentlyContinue
+  # After shutdown an exit would trigger rollback against the active session.
+  while ($true) {
+    & node (Join-Path $ScriptDir "lib\pui-updater.js") standalone-busy
+    if ($LASTEXITCODE -eq 0) { break }
+    if ($LASTEXITCODE -ne 75) { Write-Host "  could not verify standalone Pi idle state" -ForegroundColor Red; exit 1 }
+    Start-Sleep -Seconds 2
+  }
+  # Repeat the full idle check if Web returned during the standalone wait.
+} while (@(Get-PiWebPid).Count -gt 0)
+
+# Settings may have changed during either idle wait, including post-stop retries.
+& node $Lib "preflight-mcp" $mcpNative $mcpShared $piSettings | Out-Null
+if ($LASTEXITCODE -ne 0) { exit 1 }
+$piWebAccess = [string](& node $Lib "resolve-web-config-path" ([string]$Stack.configPaths.piWebAccess) ([string]$Stack.configPaths.piAgentDir))
+if ($LASTEXITCODE -ne 0 -or -not $piWebAccess) { Write-Host "  web config path resolution failed" -ForegroundColor Red; exit 1 }
+$askUserConfig = [string](& node $Lib "resolve-config-path" ([string]$Stack.configPaths.askUserQuestion) ([string]$Stack.askUserQuestion.configRelativePath))
+if ($LASTEXITCODE -ne 0 -or -not $askUserConfig) { Write-Host "  ask-user-question config path resolution failed" -ForegroundColor Red; exit 1 }
+Backup-PuiConfig $piWebAccess
+Backup-PuiConfig $askUserConfig
+& node $Lib "validate" $piWebAccess *> $null
+if ($LASTEXITCODE -ne 0) { Write-Host "  invalid web configuration left unchanged: $piWebAccess" -ForegroundColor Red; exit 1 }
+& node $Lib "validate" $askUserConfig *> $null
+if ($LASTEXITCODE -ne 0) { Write-Host "  invalid ask-user-question configuration left unchanged: $askUserConfig" -ForegroundColor Red; exit 1 }
+$previousWebPath = $env:PUI_SNAPSHOT_WEB_PATH
+$previousAskPath = $env:PUI_SNAPSHOT_ASK_PATH
+try {
+  $env:PUI_SNAPSHOT_WEB_PATH = $piWebAccess
+  $env:PUI_SNAPSHOT_ASK_PATH = $askUserConfig
+  & node (Join-Path $ScriptDir "lib\pui-updater.js") snapshot-packages $packageDir
+  if ($LASTEXITCODE -ne 0) { throw "Could not snapshot package artifacts" }
+} finally {
+  $env:PUI_SNAPSHOT_WEB_PATH = $previousWebPath
+  $env:PUI_SNAPSHOT_ASK_PATH = $previousAskPath
+}
+Remove-Item Env:PUI_CONFIG_SNAPSHOT -ErrorAction SilentlyContinue
+$packagesMutated = $true
 Write-Host "  updating @agegr/pi-web..."
 $piWebSpec = "$($Stack.upstream.gui.npm)@$($Stack.upstream.gui.version)"
 $npmExit = 1
@@ -467,7 +547,7 @@ if ($piWebCodingAgentVer -and $piCur -ne $piWebCodingAgentVer) {
   Write-Host "  standalone pi already at $piWebCodingAgentVer"
 }
 
-# Apply the temporary exact-version Pi #8782 runtime backport before any
+# Apply the temporary exact-version Pi virtual compaction steering patch before any
 # restart. This is fatal: an unpatched PUI Pi Web is unsupported.
 $globalRoot = & npm root -g
 $piWebPkgRoot = Join-Path (Join-Path $globalRoot "@agegr") "pi-web"
@@ -475,9 +555,9 @@ $backportScript = Join-Path $ScriptDir "lib\pui-pi-8782-backport.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $backportScript apply $ScriptDir $piWebPkgRoot 2>&1 | Out-Null; $backportExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($backportExit -ne 0) { Write-Host "  Pi #8782 backport could not be applied; update aborted" -ForegroundColor Red; exit 1 }
+if ($backportExit -ne 0) { Write-Host "  Pi virtual compaction steering patch could not be applied; update aborted" -ForegroundColor Red; exit 1 }
 Assert-NoInjectedFailure "pi-8782-backport"
-Write-Host "  Pi #8782 backport applied to Pi Web runtime"
+Write-Host "  Pi virtual compaction steering patch applied to Pi Web runtime"
 
 $standalonePiRoot = Join-Path $globalRoot "@earendil-works\pi-coding-agent"
 $reasoningPatchScript = Join-Path $ScriptDir "lib\pui-reasoning-summary-patch.js"
@@ -513,7 +593,7 @@ if (Test-Path $puiIconsDir) {
       & node $integrationScript apply $ScriptDir $piWebPkgRoot 2>&1 | ForEach-Object { Write-Host "    $_" }
       if ($LASTEXITCODE -ne 0) { throw "Pi Web update integration failed" }
       Assert-NoInjectedFailure "pi-web-integration"
-    }
+    } else { throw "Pi Web icon directory missing" }
   } catch {
     Write-Host "  PUI branding/icon override failed: $_" -ForegroundColor Red
     exit 1
@@ -560,7 +640,6 @@ foreach ($spec in @($Stack.retiredPiPackages)) {
     if ($piRemove.out) { $piRemove.out -split "`r?`n" | ForEach-Object { if ($_) { Write-Host "    $_" } } }
     $piExit = $piRemove.exit
     if ($piExit -ne 0) { Write-Host "  failed to retire $spec" -ForegroundColor Red; exit 1 }
-    $installedPackages = @($installedPackages | Where-Object { $_ -ne $spec -and -not $_.StartsWith("$spec@") })
   }
 }
 foreach ($spec in @($Stack.piPackages)) {
@@ -641,8 +720,8 @@ try {
 if ($fffRetiredExit -ne 0) { Write-Host "  pi-fff retired feature removal failed" -ForegroundColor Red; exit 1 }
 Write-Host "  pi-fff feature state reconciled (startup notices disabled; custom agent tools disabled)"
 
-# Reconcile pi-goal settings: unlimited automatic turns with a readable status line.
-$goalCfg = '{"continuationLimits":{"automaticTurns":null,"noProgressTurns":3}}'
+# Apply stack-owned continuation limits and retire any owned legacy pi-goal patch.
+$goalCfg = $Stack.goal | ConvertTo-Json -Depth 10 -Compress
 $goalCfgFile = [System.IO.Path]::GetTempFileName()
 [System.IO.File]::WriteAllText($goalCfgFile, $goalCfg, [System.Text.UTF8Encoding]::new($false))
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
@@ -651,10 +730,14 @@ finally { Remove-Item $goalCfgFile -Force -ErrorAction SilentlyContinue; $ErrorA
 if ($goalExit -ne 0) { Write-Host "  pi-goal settings reconciliation failed" -ForegroundColor Red; exit 1 }
 $goalPatchScript = Join-Path $ScriptDir "lib\pui-goal-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try { & node $goalPatchScript apply 2>&1 | Out-Null; $goalPatchExit = $LASTEXITCODE }
+try { & node $goalPatchScript remove | Out-Null; $goalPatchExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($goalPatchExit -ne 0) { Write-Host "  pi-goal status patch could not be applied (version drift); the turn counter may still show 'automatic Unlimited'." -ForegroundColor Yellow }
-else { Write-Host "  pi-goal configured for unlimited turns with a readable status line" }
+if ($goalPatchExit -ne 0) { Write-Host "  pi-goal legacy cleanup failed" -ForegroundColor Red; exit 1 }
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { & node $goalPatchScript verify | Out-Null; $goalVerifyExit = $LASTEXITCODE }
+finally { $ErrorActionPreference = $prev }
+if ($goalVerifyExit -ne 0) { Write-Host "  pi-goal verification failed" -ForegroundColor Red; exit 1 }
+Assert-NoInjectedFailure "goal-patch"
 
 # Verify the node-pty native binding for @99percentpeople/pi-background-tasks.
 $nativeCheck = Join-Path $ScriptDir "lib\pui-native-check.js"
@@ -666,47 +749,20 @@ $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $backgroundPatch apply 2>&1 | Out-Null; $backgroundPatchExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
 if ($backgroundPatchExit -ne 0) { Write-Host "  pi-background-tasks compatibility patch could not be applied (version or bundle drift); update aborted." -ForegroundColor Red; exit 1 }
+Assert-NoInjectedFailure "background-tasks-patch"
 Write-Host "  pi-background-tasks guidance, runtime isolation, idle activity, and PTY kill guard applied"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $subagentsPatch apply 2>&1 | Out-Null; $subagentsPatchExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
 if ($subagentsPatchExit -ne 0) { Write-Host "  pi-subagents policy patch could not be applied (version or metadata drift); update aborted." -ForegroundColor Red; exit 1 }
+Assert-NoInjectedFailure "subagents-patch"
 Write-Host "  pi-subagents policy applied"
 
 Write-Host "  reconciling managed Playwright MCP..."
-$mcpDef = [ordered]@{
-  command = [string]$Stack.mcp.command
-  args = @($Stack.mcp.args)
-  lifecycle = [string]$Stack.mcp.lifecycle
-  directTools = @($Stack.mcp.directTools)
-} | ConvertTo-Json -Depth 10 -Compress
-$mcpDefFile = [System.IO.Path]::GetTempFileName()
-[System.IO.File]::WriteAllText($mcpDefFile, $mcpDef, [System.Text.UTF8Encoding]::new($false))
-$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try {
-  & node $Lib "set-server" $mcpShared ([string]$Stack.mcp.serverName) "@$mcpDefFile" 2>&1 | Out-Null
-  $mcpExit = $LASTEXITCODE
-} finally {
-  Remove-Item $mcpDefFile -Force -ErrorAction SilentlyContinue
-  $ErrorActionPreference = $prev
-}
-if ($mcpExit -eq 2) {
-  Write-Host "  existing Playwright MCP has a materially different configuration; update aborted" -ForegroundColor Red
-  exit 1
-}
-if ($mcpExit -ne 0) {
-  Write-Host "  failed to reconcile Playwright MCP" -ForegroundColor Red
-  exit 1
-}
-# Reconcile MCP footer status: keep the extension status bar quiet.
-$mcFooterCfg = @{ settings = @{ mcpFooterStatus = [string]$Stack.mcp.footerStatus } } | ConvertTo-Json -Compress
-$mcFooterFile = [System.IO.Path]::GetTempFileName()
-[System.IO.File]::WriteAllText($mcFooterFile, $mcFooterCfg, [System.Text.UTF8Encoding]::new($false))
-$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try { & node $Lib "merge-object" $mcpShared "@$mcFooterFile" 2>&1 | Out-Null; $mcFooterExit = $LASTEXITCODE }
-finally { Remove-Item $mcFooterFile -Force -ErrorAction SilentlyContinue; $ErrorActionPreference = $prev }
-if ($mcFooterExit -ne 0) { Write-Host "  MCP footer status reconciliation failed" -ForegroundColor Red; exit 1 }
-Write-Host "  MCP footer status configured (mcpFooterStatus=$($Stack.mcp.footerStatus))"
+& node $Lib "apply-mcp" $mcpNative $mcpShared $piSettings | Out-Null
+if ($LASTEXITCODE -ne 0) { exit 1 }
+& node $Lib "verify-mcp" $mcpNative $mcpShared $piSettings | Out-Null
+if ($LASTEXITCODE -ne 0) { exit 1 }
 Assert-NoInjectedFailure "config-migration"
 & node (Join-Path $ScriptDir "lib\pui-update-extension.js") install $ScriptDir | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Host "  PUI update extension replacement failed" -ForegroundColor Red; exit 1 }
@@ -737,8 +793,6 @@ finally { $ErrorActionPreference = $prev }
 if ($modelsExit -ne 0) { Write-Host "  model catalog refresh failed" -ForegroundColor Red; exit 1 }
 
 # 7. managed pins converge to stack.json; unrelated package pins are preserved.
-
-# 8. do not rewrite web/MCP config unless schema migration required (not in v1)
 
 # 9. restart pi-web if autostart enabled. Keep the VBS as the logon
 # registration, but launch the absolute npm shim directly so update and
@@ -943,8 +997,29 @@ if ($sessionCommunicationPatchGuardExit -eq 75 -or $sessionCommunicationPatchGua
   if (-not (Test-Path $sessionCommunicationPatchGuardReady)) { throw "Pi Web session communication rollback guard did not become ready" }
   $sessionCommunicationPatchCommitted = $true
 }
+$packageCommitted = $true
 Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
 } finally {
+  if ($stagedRun -and -not $packagesMutated) {
+    # No package mutation yet. Replaying snapshots could interrupt live sessions.
+    foreach ($snapshot in @($packageSnapshot, $backgroundSnapshot, $subagentsSnapshot, $reasoningSnapshot, $skillLoaderSnapshot, $sessionTitleSnapshot, $sessionCommunicationSnapshot, $modelCatalogSnapshot, $modelPolicySnapshot, $sessionCommunicationPatchSnapshot)) {
+      if ($snapshot) { Remove-Item -LiteralPath $snapshot -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if ($deferredIdle) { exit 75 }
+    if ($stopPhase) { Restore-PiWebAfterInterruptedUpdate }
+    if ($env:PUI_CAN_DEFER_IDLE -eq "1") {
+      Write-Host "PUI update aborted before mutation"
+      exit 76
+    }
+  } elseif ($stagedRun) {
+  if ($packageSnapshot) {
+    $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try {
+      if (-not $packageCommitted) { & node (Join-Path $ScriptDir "lib\pui-updater.js") restore-packages $packageSnapshot }
+      if ($packageCommitted -or $LASTEXITCODE -eq 0) { Remove-Item -LiteralPath $packageSnapshot -Recurse -Force -ErrorAction SilentlyContinue }
+      else { Write-Host "  FAILED to restore package artifacts. Recovery snapshot retained at $packageSnapshot" -ForegroundColor Red }
+    } finally { $ErrorActionPreference = $prev }
+  }
   Restore-PiWebAfterInterruptedUpdate
   if ($sessionCommunicationPatchSnapshot -and -not $sessionCommunicationPatchCommitted) {
     $sessionCommunicationPatchSnapshotResolved = $false
@@ -1026,6 +1101,7 @@ Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
     if ($backgroundRestoreExit -eq 0) { $backgroundSnapshotResolved = $true }
     else { Write-Host "  FAILED to restore pi-background-tasks compatibility artifacts; recovery snapshot retained at $backgroundSnapshot" -ForegroundColor Red }
     if ($backgroundSnapshotResolved) { Remove-Item $backgroundSnapshot -Recurse -Force -ErrorAction SilentlyContinue }
+  }
   }
   Wait-IfInteractive
 }

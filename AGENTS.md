@@ -4,7 +4,7 @@
 
 PUI is a composition profile for vanilla Pi. It installs exact upstream components without a separate PUI runtime process, persistent service, retained checkout, or Pi fork. A small inert update extension, a lightweight skill-loader extension, and an exact Pi Web integration remain installed.
 
-- Treat `stack.json` as the source of truth for exact managed package versions, retired packages, paths, tools, MCP configuration (including `mcpFooterStatus`), web routing, shipped subagent model-mapping defaults, pi-goal continuation limits, PUI-owned extension metadata, and the Pi Web endpoint. `package.json.version` is the source release version; the installed update-extension manifest is the installed identity.
+- Treat `stack.json` as the source of truth for exact managed package versions, retired packages, paths, tools, MCP configuration, web routing, shipped subagent model-mapping defaults, pi-goal continuation limits, PUI-owned extension metadata, and the Pi Web endpoint. `package.json.version` is the source release version; the installed update-extension manifest is the installed identity.
 - Preserve unrelated user configuration. Back up existing JSON before changing it, validate inputs, and use structural merges instead of textual replacement.
 - Perform installation and update mutations through the repository entry points. Do not document or introduce a manual sequence that bypasses `install.*` or `update.*`.
 - Do not modify user projects, sessions, authentication, skills, model/provider configuration, or unrelated MCP entries.

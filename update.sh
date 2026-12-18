@@ -2,10 +2,22 @@
 # PUI updater for native macOS and Linux. Preserves architecture; runs smoke suite after.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+  node "$SCRIPT_DIR/lib/pui-config.js" assert-default-profile || exit 1
+fi
 if [ "${1:-}" != "--apply-staged" ] && [ "${PUI_APPLY_STAGED:-}" != "1" ]; then
   exec node "$SCRIPT_DIR/lib/pui-updater.js" manual "$SCRIPT_DIR"
 fi
 if [ "${1:-}" = "--apply-staged" ]; then shift; fi
+unset PUI_REQUIRE_INSTALLED_IDENTITY
+reject_preflight() {
+  if [ "${PUI_CAN_DEFER_IDLE:-}" = 1 ]; then
+    echo "PUI update aborted before mutation" >&2
+    exit 76
+  fi
+  exit 1
+}
+trap reject_preflight EXIT
 LIB="$SCRIPT_DIR/lib/pui-config.js"
 STACK="$SCRIPT_DIR/stack.json"
 STACK_READER="$SCRIPT_DIR/lib/pui-stack.js"
@@ -77,10 +89,9 @@ echo "=== PUI update ($OS_NAME) ==="
 
 BACKUP_FILES=()
 
-PI_WEB_ACCESS="$(expand_path "$(jget configPaths.piWebAccess)")"
 PI_AGENT_DIR="$(expand_path "$(jget configPaths.piAgentDir)")"
+MCP_NATIVE="$(expand_path "$(jget configPaths.mcpNative)")"
 MCP_SHARED="$(expand_path "$(jget configPaths.mcpShared)")"
-MCP_FOOTER_STATUS="$(jget mcp.footerStatus)"
 PI_SETTINGS="$(expand_path "$(jget configPaths.piSettings)")"
 PI_FFF_FEATURES="$(expand_path "$(jget configPaths.piFffFeatures)")"
 PI_GOAL="$(expand_path "$(jget configPaths.piGoal)")"
@@ -88,9 +99,9 @@ PUI_SUBAGENTS_CONFIG="$(expand_path "$(jget configPaths.puiSubagents)")"
 PUI_REASONING_SUMMARIES="$(expand_path "$(jget configPaths.puiReasoningSummaries)")"
 PUI_SESSION_TITLES="$(expand_path "$(jget configPaths.puiSessionTitles)")"
 PUI_MODEL_POLICY_CONFIG="$(expand_path "$(jget configPaths.puiModelPolicy)")"
-ASK_USER_CONFIG="$(node "$LIB" resolve-config-path "$(jget configPaths.askUserQuestion)" "$(jget askUserQuestion.configRelativePath)")" || { echo "  ask-user-question config path resolution failed" >&2; exit 1; }
 PIWEB_URL="$(jget piWeb.url)"
 
+node "$LIB" assert-safe-mcp-backup "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || exit 1
 # Pi Web's npm shim runs as ".../bin/pi-web" and Next.js retitles its child
 # process, so a package-path-only pattern misses the agent entirely. pgrep -f
 # cannot see a launchd-spawned Pi Web at all (verified on macOS 26), so read the
@@ -341,18 +352,48 @@ recover_piweb_service() {
 finish_update_on_exit() {
   exit_status=$?
   trap - EXIT
+  if [ "$PACKAGES_MUTATED" -eq 0 ]; then
+    # No package mutation yet. Replaying snapshots could interrupt live sessions.
+    for snapshot in "$PACKAGE_SNAPSHOT" "$BACKGROUND_SNAPSHOT" "$SUBAGENTS_SNAPSHOT" "$REASONING_SNAPSHOT" "$SKILL_LOADER_SNAPSHOT" "$SESSION_TITLE_SNAPSHOT" "$SESSION_COMMUNICATION_SNAPSHOT" "$MODEL_CATALOG_SNAPSHOT" "$MODEL_POLICY_SNAPSHOT" "$SESSION_COMMUNICATION_PATCH_SNAPSHOT"; do
+      if [ -n "$snapshot" ]; then rm -rf -- "$snapshot"; fi
+    done
+    if [ "$DEFERRED_IDLE" -eq 1 ]; then exit 75; fi
+    if [ "$STOP_PHASE" -eq 0 ]; then reject_preflight; fi
+    recover_piweb_service || exit 1
+    if [ "${PUI_CAN_DEFER_IDLE:-}" = 1 ]; then reject_preflight; fi
+    exit "$exit_status"
+  fi
+  if [ -n "$PACKAGE_SNAPSHOT" ]; then
+    if [ "$exit_status" -eq 0 ] || node "$SCRIPT_DIR/lib/pui-updater.js" restore-packages "$PACKAGE_SNAPSHOT"; then
+      rm -rf -- "$PACKAGE_SNAPSHOT"
+    else
+      echo "  FAILED to restore package artifacts. Recovery snapshot retained at $PACKAGE_SNAPSHOT" >&2
+      exit_status=1
+    fi
+  fi
   if ! recover_piweb_service; then exit_status=1; fi
   restore_background_patch_on_exit "$exit_status"
 }
+PACKAGE_SNAPSHOT=""
+DEFERRED_IDLE=0
+STOP_PHASE=0
+PACKAGES_MUTATED=0
 trap finish_update_on_exit EXIT
+package_dir="$(mktemp -d "${TMPDIR:-/tmp}/pui-packages.XXXXXX")"
+PACKAGE_SNAPSHOT="$package_dir"
 
-for f in "$PI_WEB_ACCESS" "$MCP_SHARED" "$PI_SETTINGS" "$PI_FFF_FEATURES" "$PI_GOAL" "$ASK_USER_CONFIG" "$PUI_SUBAGENTS_CONFIG" "$PUI_REASONING_SUMMARIES" "$PUI_SESSION_TITLES" "$PUI_MODEL_POLICY_CONFIG"; do
+back_up_config() {
+  local f="$1" BK
   if [ -f "$f" ]; then
     BK="$(node "$LIB" backup "$f" | tail -1)" || { echo "  backup failed: $f" >&2; exit 1; }
     echo "  backed up: $BK"
     BACKUP_FILES+=("$BK")
   fi
+}
+for f in "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" "$PI_FFF_FEATURES" "$PI_GOAL" "$PUI_SUBAGENTS_CONFIG" "$PUI_REASONING_SUMMARIES" "$PUI_SESSION_TITLES" "$PUI_MODEL_POLICY_CONFIG"; do
+  back_up_config "$f"
 done
+node "$LIB" preflight-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || exit 1
 if [ -f "$PUI_REASONING_SUMMARIES" ] && ! node "$LIB" validate-reasoning-summary-modes "$PUI_REASONING_SUMMARIES" >/dev/null 2>&1; then
   echo "  invalid reasoning-summary configuration backed up and left unchanged: $PUI_REASONING_SUMMARIES" >&2
   exit 1
@@ -368,54 +409,95 @@ fi
 
 # Final fail-safe idle check must happen while the server can still report its
 # active sessions. If a running Pi Web cannot report activity, fail closed.
-if piweb_running; then
-  RUNNING_JSON="$(curl -sf --max-time 3 "$PIWEB_URL/api/agent/running" 2>/dev/null)" || { echo "  could not verify Pi Web idle state; update aborted" >&2; exit 1; }
-  set +e
-  node -e 'const s=JSON.parse(process.argv[1]);if(!Array.isArray(s.runningSessionIds))process.exit(2);process.exit(s.runningSessionIds.length?75:0)' "$RUNNING_JSON"
-  RUNNING_EXIT=$?
-  set -e
-  if [ "$RUNNING_EXIT" -eq 75 ]; then echo "  active Pi Web sessions appeared; update deferred without stopping them" >&2; exit 75; fi
-  if [ "$RUNNING_EXIT" -ne 0 ]; then echo "  Pi Web returned an invalid activity response; update aborted" >&2; exit 1; fi
-fi
+wait_for_update_idle() {
+  while :; do
+    STANDALONE_EXIT=0
+    env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" standalone-busy || STANDALONE_EXIT=$?
+    if [ "$STANDALONE_EXIT" -eq 75 ]; then
+      if [ "$STOP_PHASE" -eq 0 ] && [ "${PUI_CAN_DEFER_IDLE:-}" = 1 ]; then
+        DEFERRED_IDLE=1
+        echo "  standalone Pi became active; update deferred without stopping it" >&2
+        exit 75
+      fi
+      sleep 2
+      continue
+    fi
+    if [ "$STANDALONE_EXIT" -ne 0 ]; then echo "  could not verify standalone Pi idle state" >&2; exit 1; fi
+    piweb_running || break
+    RUNNING_JSON="$(curl -sf --max-time 3 "$PIWEB_URL/api/agent/running" 2>/dev/null)" || { echo "  could not verify Pi Web idle state; update aborted" >&2; exit 1; }
+    set +e
+    node -e 'const s=JSON.parse(process.argv[1]),a=s.subagentsActiveSessionIds;if(!Array.isArray(s.runningSessionIds)||(!Array.isArray(a)&&!(a===undefined&&require(process.argv[2]).version==="0.8.11")))process.exit(2);process.exit(s.runningSessionIds.length||a?.length?75:0)' "$RUNNING_JSON" "$GLOBAL_ROOT/@agegr/pi-web/package.json"
+    RUNNING_EXIT=$?
+    set -e
+    if [ "$RUNNING_EXIT" -eq 0 ]; then break; fi
+    if [ "$RUNNING_EXIT" -ne 75 ]; then echo "  Pi Web returned an invalid activity response; update aborted" >&2; exit 1; fi
+    if [ "$STOP_PHASE" -eq 0 ] && [ "${PUI_CAN_DEFER_IDLE:-}" = 1 ]; then
+      DEFERRED_IDLE=1
+      echo "  active Pi Web sessions appeared; update deferred without stopping them" >&2
+      exit 75
+    fi
+    # Legacy transaction workers interpret every failed script as a rollback.
+    sleep 2
+  done
+}
+wait_for_update_idle
 
+STOP_PHASE=1
 # Stop the configured service manager before killing any leftover process so
 # restart-on-failure cannot race the global package update.
-AUTOSTART_CONFIGURED=0
-if [ "$OS_NAME" = "macOS" ] && [ -f "$PLIST" ]; then
-  AUTOSTART_CONFIGURED=1
-  PIWEB_STOPPED=1
-  if launchctl print "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1; then
-    launchctl unload "$PLIST" 2>/dev/null || { echo "  failed to stop LaunchAgent $PLIST_LABEL" >&2; exit 1; }
+while :; do
+  if [ "$OS_NAME" = "macOS" ] && [ -f "$PLIST" ]; then
+    AUTOSTART_CONFIGURED=1
+    PIWEB_STOPPED=1
+    if launchctl print "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1; then
+      launchctl unload "$PLIST" 2>/dev/null || { echo "  failed to stop LaunchAgent $PLIST_LABEL" >&2; exit 1; }
+    fi
+  elif [ "$OS_NAME" = "Linux" ] && systemctl --user is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
+    AUTOSTART_CONFIGURED=1
+    PIWEB_STOPPED=1
+    systemctl --user stop "$SERVICE_NAME" 2>/dev/null || { echo "  failed to stop $SERVICE_NAME" >&2; exit 1; }
   fi
-elif [ "$OS_NAME" = "Linux" ] && systemctl --user is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
-  AUTOSTART_CONFIGURED=1
-  PIWEB_STOPPED=1
-  systemctl --user stop "$SERVICE_NAME" 2>/dev/null || { echo "  failed to stop $SERVICE_NAME" >&2; exit 1; }
-fi
-
-if piweb_running; then
-  PIWEB_STOPPED=1
-  stop_piweb_processes
-fi
-# Wait until the pi-web process is actually gone before npm install (parity with Windows).
-for _ in $(seq 1 15); do
+  if piweb_running; then
+    PIWEB_STOPPED=1
+    stop_piweb_processes
+  fi
+  # Wait until the pi-web process is actually gone before npm install (parity with Windows).
+  for _ in $(seq 1 15); do
+    piweb_running || break
+    sleep 1
+  done
+  # Fail fast if pi-web is still running: proceeding would make npm hit EBUSY (parity with Windows).
+  if piweb_running; then
+    echo "  could not stop Pi Web (PID $(piweb_pids | tr '\n' ' ')); close Pi Web and rerun the update; update aborted" >&2
+    exit 1
+  fi
+  # The identity requirement belongs to the detached worker running the installed
+  # extension; a staged release tree has no certified lib/manifest.json beside it.
+  # After shutdown an exit would trigger rollback against the active session.
+  while :; do
+    STANDALONE_EXIT=0
+    env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" standalone-busy || STANDALONE_EXIT=$?
+    if [ "$STANDALONE_EXIT" -eq 0 ]; then break; fi
+    if [ "$STANDALONE_EXIT" -ne 75 ]; then echo "  could not verify standalone Pi idle state" >&2; exit 1; fi
+    sleep 2
+  done
+  # Web could have restarted while a standalone session was running.
   piweb_running || break
-  sleep 1
+  wait_for_update_idle
 done
-# Fail fast if pi-web is still running: proceeding would make npm hit EBUSY (parity with Windows).
-if piweb_running; then
-  echo "  could not stop Pi Web (PID $(piweb_pids | tr '\n' ' ')); close Pi Web and rerun the update; update aborted" >&2
-  exit 1
-fi
-set +e
-# The identity requirement belongs to the detached worker running the installed
-# extension; a staged release tree has no certified lib/manifest.json beside it.
-env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" standalone-busy
-STANDALONE_EXIT=$?
-set -e
-if [ "$STANDALONE_EXIT" -eq 75 ]; then echo "  standalone Pi became active; update deferred" >&2; exit 75; fi
-if [ "$STANDALONE_EXIT" -ne 0 ]; then echo "  could not verify standalone Pi idle state" >&2; exit 1; fi
 
+# Settings may have changed during either idle wait, including post-stop retries.
+node "$LIB" preflight-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || exit 1
+PI_WEB_ACCESS="$(node "$LIB" resolve-web-config-path "$(jget configPaths.piWebAccess)" "$(jget configPaths.piAgentDir)")" || { echo "  web config path resolution failed" >&2; exit 1; }
+ASK_USER_CONFIG="$(node "$LIB" resolve-config-path "$(jget configPaths.askUserQuestion)" "$(jget askUserQuestion.configRelativePath)")" || { echo "  ask-user-question config path resolution failed" >&2; exit 1; }
+back_up_config "$PI_WEB_ACCESS"
+back_up_config "$ASK_USER_CONFIG"
+node "$LIB" validate "$PI_WEB_ACCESS" >/dev/null 2>&1 || { echo "  invalid web configuration left unchanged: $PI_WEB_ACCESS" >&2; exit 1; }
+node "$LIB" validate "$ASK_USER_CONFIG" >/dev/null 2>&1 || { echo "  invalid ask-user-question configuration left unchanged: $ASK_USER_CONFIG" >&2; exit 1; }
+PUI_SNAPSHOT_WEB_PATH="$PI_WEB_ACCESS" PUI_SNAPSHOT_ASK_PATH="$ASK_USER_CONFIG" \
+  node "$SCRIPT_DIR/lib/pui-updater.js" snapshot-packages "$package_dir" || { echo "  Could not snapshot package artifacts" >&2; exit 1; }
+unset PUI_CONFIG_SNAPSHOT
+PACKAGES_MUTATED=1
 echo "  updating @agegr/pi-web..."
 PIWEB_SPEC="$(jget upstream.gui.npm)@$(jget upstream.gui.version)"
 NPM_EXIT=1
@@ -450,15 +532,15 @@ else
   echo "  standalone pi already at $PIWEB_CA_VER"
 fi
 
-# Apply the temporary exact-version Pi #8782 runtime backport before any
+# Apply the temporary exact-version Pi virtual compaction steering patch before any
 # restart. This is fatal: an unpatched PUI Pi Web is unsupported.
 PIWEB_PKG_ROOT="$(npm root -g 2>/dev/null)/@agegr/pi-web"
 if ! node "$SCRIPT_DIR/lib/pui-pi-8782-backport.js" apply "$SCRIPT_DIR" "$PIWEB_PKG_ROOT" >/dev/null; then
-  echo "  Pi #8782 backport could not be applied; update aborted" >&2
+  echo "  Pi virtual compaction steering patch could not be applied; update aborted" >&2
   exit 1
 fi
 pui_fail pi-8782-backport
-echo "  Pi #8782 backport applied to Pi Web runtime"
+echo "  Pi virtual compaction steering patch applied to Pi Web runtime"
 
 PI_STANDALONE_ROOT="${GLOBAL_ROOT}/@earendil-works/pi-coding-agent"
 if ! node "$SCRIPT_DIR/lib/pui-reasoning-summary-patch.js" migrate-legacy "$SCRIPT_DIR" "$PIWEB_PKG_ROOT" "$PI_STANDALONE_ROOT" >/dev/null; then
@@ -553,14 +635,12 @@ FFF_RETIRED="$(node -e 'const s=require(process.argv[1]);process.stdout.write(JS
 node "$LIB" remove-array-items "$PI_FFF_FEATURES" enabledFeatures "$FFF_RETIRED" >/dev/null || { echo "  pi-fff retired feature removal failed" >&2; exit 1; }
 echo "  pi-fff feature state reconciled (startup notices disabled; custom agent tools disabled)"
 
-# Reconcile pi-goal settings: unlimited automatic turns with a readable status line.
-GOAL_CFG='{"continuationLimits":{"automaticTurns":null,"noProgressTurns":3}}'
+# Apply stack-owned continuation limits and retire any owned legacy pi-goal patch.
+GOAL_CFG="$(jget goal)"
 node "$LIB" merge-object "$PI_GOAL" "$GOAL_CFG" >/dev/null || { echo "  pi-goal settings reconciliation failed" >&2; exit 1; }
-if ! node "$SCRIPT_DIR/lib/pui-goal-patch.js" apply >/dev/null 2>&1; then
-  echo "  pi-goal status patch could not be applied (version drift); the turn counter may still show 'automatic Unlimited'." >&2
-else
-  echo "  pi-goal configured for unlimited turns with a readable status line"
-fi
+node "$SCRIPT_DIR/lib/pui-goal-patch.js" remove >/dev/null || { echo "  pi-goal legacy cleanup failed" >&2; exit 1; }
+node "$SCRIPT_DIR/lib/pui-goal-patch.js" verify >/dev/null || { echo "  pi-goal verification failed" >&2; exit 1; }
+pui_fail goal-patch
 
 # Verify the node-pty native binding for @99percentpeople/pi-background-tasks.
 if ! node "$SCRIPT_DIR/lib/pui-native-check.js" ensure "$PI_AGENT_DIR/npm" >/dev/null 2>&1; then
@@ -571,31 +651,18 @@ if ! node "$BACKGROUND_PATCH" apply >/dev/null 2>&1; then
   echo "  pi-background-tasks compatibility patch could not be applied (version or bundle drift); update aborted." >&2
   exit 1
 fi
+pui_fail background-tasks-patch
 echo "  pi-background-tasks guidance, runtime isolation, idle activity, and PTY kill guard applied"
 if ! node "$SUBAGENTS_PATCH" apply >/dev/null 2>&1; then
   echo "  pi-subagents policy patch could not be applied (version or metadata drift); update aborted." >&2
   exit 1
 fi
+pui_fail subagents-patch
 echo "  pi-subagents policy applied"
 
 echo "  reconciling managed Playwright MCP..."
-MCP_DEF="$(node -e 'const s=require(process.argv[1]);process.stdout.write(JSON.stringify({command:s.mcp.command,args:s.mcp.args,lifecycle:s.mcp.lifecycle,directTools:s.mcp.directTools}))' "$STACK")"
-set +e
-node "$LIB" set-server "$MCP_SHARED" "$(jget mcp.serverName)" "$MCP_DEF" >/dev/null
-MCP_EXIT=$?
-set -e
-if [ "$MCP_EXIT" -eq 2 ]; then
-  echo "  existing Playwright MCP has a materially different configuration; update aborted" >&2
-  exit 1
-fi
-if [ "$MCP_EXIT" -ne 0 ]; then
-  echo "  failed to reconcile Playwright MCP" >&2
-  exit 1
-fi
-# Reconcile MCP footer status: keep the extension status bar quiet.
-MCP_FOOTER_CFG="$(node -e 'process.stdout.write(JSON.stringify({settings:{mcpFooterStatus:process.argv[1]}}))' "$MCP_FOOTER_STATUS")"
-node "$LIB" merge-object "$MCP_SHARED" "$MCP_FOOTER_CFG" >/dev/null || { echo "  MCP footer status reconciliation failed" >&2; exit 1; }
-echo "  MCP footer status configured (mcpFooterStatus=$MCP_FOOTER_STATUS)"
+node "$LIB" apply-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || exit 1
+node "$LIB" verify-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || exit 1
 pui_fail config-migration
 if ! node "$LIB" validate-model-policy "$PUI_MODEL_POLICY_CONFIG" >/dev/null; then
   echo "  model-policy configuration is invalid and was not overwritten" >&2

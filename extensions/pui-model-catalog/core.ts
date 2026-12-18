@@ -1,23 +1,10 @@
 import type { Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { installPuiModelResolver, type PuiModelResolver } from "./resolver.ts";
-
-interface TypeApi {
-  Object(properties: Record<string, unknown>, options?: Record<string, unknown>): unknown;
-  String(options?: Record<string, unknown>): unknown;
-  Optional(schema: unknown): unknown;
-}
+import type { Type as TypeBox } from "typebox";
 
 type ModelCatalogPi = Pick<ExtensionAPI, "registerTool">;
 type AvailableModel = Model<any>;
-
-function fallbackType(): TypeApi {
-  return {
-    Object: (properties, options = {}) => ({ type: "object", properties, ...options }),
-    String: (options = {}) => ({ type: "string", ...options }),
-    Optional: (schema) => schema,
-  };
-}
 
 function serializeModel(model: AvailableModel, resolver: PuiModelResolver) {
   const cost = {
@@ -42,14 +29,14 @@ function serializeModel(model: AvailableModel, resolver: PuiModelResolver) {
 }
 
 function text(value: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
+  return { details: undefined, content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
 }
 
 export function registerPuiModelCatalog(
   pi: ModelCatalogPi,
-  options: { Type?: TypeApi } = {},
+  options: { Type: typeof TypeBox },
 ): void {
-  const Type = options.Type ?? fallbackType();
+  const Type = options.Type;
   const resolver = installPuiModelResolver();
   pi.registerTool({
     name: "model_list",

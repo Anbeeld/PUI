@@ -50,12 +50,166 @@ const {
   validateModelCatalogExtensionIdentity,
   validateModelPolicyExtensionIdentity,
   validateInstalledExtensionIdentities,
+  waitForInstalledBridge,
   STATUS_COPY_FILE,
   UPDATE_LOG_FILE,
   UPDATE_STATE_DIR,
 } = require(path.join(repoRoot, "lib", "pui-updater.js"));
 
 const updaterModulePath = path.join(repoRoot, "lib", "pui-updater.js");
+
+for (const phase of ["outer", "staged", "preflight"]) {
+  test(`transaction config rollback uses the last idle boundary (${phase})`, async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-config-idle-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const native = path.join(home, ".pi", "agent", "mcp.json");
+    fs.mkdirSync(path.dirname(native), { recursive: true });
+    const saved = JSON.stringify({ mcpServers: { other: { command: "my-app" } } });
+    const config = { stacks: [{ configPaths: { mcpNative: native } }], root: path.join(home, "outer"), version: phase === "outer" ? "1.3.6" : "1.4.0" };
+    let polls = 0, restored = false;
+    const result = runTransaction({
+      target: "1.4.0", current: "1.3.6", config, busyDelayMs: 0,
+      waitForIdle() { if (!polls) fs.writeFileSync(native, phase === "outer" ? saved : "{}"); },
+      standaloneBusy() { return !polls++; },
+      apply(_target, snapshotRoot) {
+        if (phase !== "outer") {
+          fs.writeFileSync(native, saved);
+          if (phase === "preflight") throw Object.assign(new Error("snapshot failed"), { preflightAborted: true });
+          const child = spawnSync(process.execPath, [updaterModulePath, "snapshot-packages", path.join(home, "stage")], {
+            env: { ...process.env, HOME: home, USERPROFILE: home, PUI_CONFIG_SNAPSHOT: snapshotRoot }, encoding: "utf8", windowsHide: true,
+          });
+          assert.equal(child.status, 0, child.stderr);
+        }
+        fs.writeFileSync(native, "{}");
+        throw new Error("package failure");
+      },
+      rollback() { restored = true; },
+      validate() {},
+    });
+    if (phase === "preflight") await assert.rejects(result, /snapshot failed/);
+    else {
+      const status = await result;
+      assert.equal(status.error, "package failure");
+      assert.equal(status.result, "rolled-back");
+    }
+    assert.equal(restored, phase !== "preflight");
+    assert.equal(fs.readFileSync(native, "utf8"), saved);
+  });
+}
+
+for (const phase of ["create", "remove", "legacy", "tamper", "mismatch", "missing", "absent"]) {
+  test(`transaction binds final Ask and Web selection across idle waits (${phase})`, async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-config-selection-"));
+    const xdg = path.join(home, "xdg");
+    const original = { ...process.env };
+    t.after(() => {
+      for (const key of ["XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR"]) {
+        if (original[key] === undefined) delete process.env[key];
+        else process.env[key] = original[key];
+      }
+      fs.rmSync(home, { recursive: true, force: true });
+    });
+    delete process.env.PI_CODING_AGENT_DIR;
+    process.env.XDG_CONFIG_HOME = xdg;
+    fs.mkdirSync(path.join(xdg, "pi"), { recursive: true });
+    const fallback = ["web.json", "ask.json"].map(name => path.join(home, name));
+    const preferred = ["web.json", "ask.json"].map(name => path.join(xdg, "pi", name));
+    const stack = { configPaths: { piWebAccess: fallback[0], piAgentDir: home, askUserQuestion: fallback[1] },
+      askUserQuestion: { configRelativePath: "pi/ask.json" } };
+    const legacy = phase === "legacy";
+    const selected = legacy ? [fallback[0], preferred[1]] : phase === "remove" ? fallback :
+      phase === "absent" ? [preferred[0], fallback[1]] : preferred;
+    const inactive = [...fallback, ...preferred].filter(file => !selected.includes(file));
+    const root = path.join(home, "outer");
+    let child, rolledBack = false;
+    const status = await runTransaction({
+      target: "1.4.0", current: "1.3.6",
+      config: { stacks: [stack, stack], root, version: legacy ? "1.3.6" : "1.4.0" },
+      waitForIdle() {
+        if (phase !== "absent") for (const file of fallback) fs.writeFileSync(file, "before");
+        if (legacy || phase === "remove") for (const file of preferred) fs.writeFileSync(file, "before");
+      },
+      standaloneBusy() { return false; },
+      apply(_target, snapshotRoot) {
+        if (!legacy) {
+          for (const file of preferred) {
+            if (phase === "remove") fs.unlinkSync(file);
+            else if (phase !== "absent") fs.writeFileSync(file, "before");
+          }
+          child = spawnSync(process.execPath, [updaterModulePath, "snapshot-packages", path.join(home, "stage")], {
+            env: { ...process.env, HOME: home, USERPROFILE: home, PUI_CONFIG_SNAPSHOT: snapshotRoot,
+              PUI_SNAPSHOT_WEB_PATH: phase === "mismatch" ? fallback[0] : selected[0],
+              PUI_SNAPSHOT_ASK_PATH: phase === "missing" ? "" : selected[1] },
+            encoding: "utf8", windowsHide: true,
+          });
+          if (child.status !== 0) throw new Error("publication failed");
+          if (phase === "tamper") {
+            const ready = path.join(root, "ready.json");
+            fs.writeFileSync(ready, JSON.stringify({ ...JSON.parse(fs.readFileSync(ready)), selection: [-1] }));
+          }
+        }
+        for (const file of inactive) fs.writeFileSync(file, "unrelated");
+        for (const file of selected) fs.writeFileSync(file, "modified");
+        if (phase === "create") throw new Error("package failure");
+      },
+      validate(version) { if (version === "1.4.0") throw new Error("validation failure"); },
+      rollback() { rolledBack = true; },
+    });
+    if (phase === "mismatch" || phase === "missing") {
+      assert.notEqual(child.status, 0);
+      assert.match(child.stderr, /Staged config selection changed/);
+      assert.equal(fs.existsSync(path.join(root, "ready.json")), false);
+      return;
+    }
+    if (!legacy) assert.equal(child.status, 0, child.stderr);
+    assert.equal(status.result, phase === "tamper" ? "recovery-required" : "rolled-back", status.error);
+    assert.equal(rolledBack, phase !== "tamper");
+    for (const file of selected) {
+      if (phase === "absent") assert.equal(fs.existsSync(file), false);
+      else assert.equal(fs.readFileSync(file, "utf8"), phase === "tamper" ? "modified" : "before");
+    }
+    for (const file of inactive) assert.equal(fs.readFileSync(file, "utf8"), "unrelated");
+  });
+}
+
+for (const damage of ["none", "empty", "missing", "redirect", "backup", "disappear"]) {
+  test(`configuration rollback checks the whole staged snapshot before replay (${damage})`, async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-config-proof-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const native = path.join(home, "native.json"), settings = path.join(home, "settings.json");
+    const other = path.join(home, "unrelated.json");
+    for (const file of [native, settings, other]) fs.writeFileSync(file, "user");
+    const root = path.join(home, "outer");
+    let rollback = false;
+    const status = await runTransaction({
+      target: "1.4.0", current: "1.3.6",
+      config: { stacks: [{ configPaths: { piSettings: settings, mcpNative: native } }], root, version: "1.4.0" },
+      waitForIdle() {}, standaloneBusy() { return false; },
+      apply(_target, snapshotRoot) {
+        const child = spawnSync(process.execPath, [updaterModulePath, "snapshot-packages", path.join(home, "stage")], {
+          env: { ...process.env, HOME: home, USERPROFILE: home, PUI_CONFIG_SNAPSHOT: snapshotRoot }, encoding: "utf8", windowsHide: true,
+        });
+        assert.equal(child.status, 0, child.stderr);
+        for (const file of [native, settings]) fs.writeFileSync(file, "modified");
+      },
+      validate(version) {
+        if (version !== "1.4.0") return;
+        const ready = path.join(root, "ready.json");
+        if (damage === "empty") fs.writeFileSync(ready, "[]");
+        if (damage === "missing") fs.unlinkSync(ready);
+        if (damage === "redirect") fs.writeFileSync(ready, JSON.stringify([{ file: other, existed: false, migration: false }]));
+        if (damage === "backup") fs.writeFileSync(path.join(root, "1-mcpNative.json"), "corrupt");
+        if (damage === "disappear") fs.unlinkSync(path.join(root, "1-mcpNative.json"));
+        throw new Error("failed validation");
+      },
+      rollback() { rollback = true; },
+    });
+    assert.equal(fs.readFileSync(other, "utf8"), "user");
+    assert.equal(status.result, damage === "none" ? "rolled-back" : "recovery-required");
+    assert.equal(rollback, damage === "none");
+    for (const file of [native, settings]) assert.equal(fs.readFileSync(file, "utf8"), damage === "none" ? "user" : "modified");
+  });
+}
 
 // Runs the updater in a child process whose temporary directory and home are test
 // owned, so no test ever reads or writes the real ~/.pi or the live status file.
@@ -148,7 +302,7 @@ test("transaction backups include every managed JSON config surface", (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-all-config-"));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const configPaths = Object.fromEntries(
-    ["piSettings", "piWebAccess", "mcpShared", "piFffFeatures", "piGoal", "askUserQuestion", "puiSubagents", "puiReasoningSummaries", "puiSessionTitles", "puiModelPolicy"]
+    ["piSettings", "piWebAccess", "mcpShared", "mcpNative", "piFffFeatures", "piGoal", "askUserQuestion", "puiSubagents", "puiReasoningSummaries", "puiSessionTitles", "puiModelPolicy"]
       .map((key) => [key, path.join(temp, `${key}.json`)]),
   );
   for (const file of Object.values(configPaths)) fs.writeFileSync(file, JSON.stringify({ file }));
@@ -470,6 +624,30 @@ test("transaction rollback restores subagent prompt files and ownership sidecars
     assert.equal(fs.existsSync(`${file}.pui-original`), false);
   }
   assert.equal(fs.existsSync(path.join(packageDir, patch.manifest)), false);
+});
+
+test("transaction backup and rollback use the effective web config, leaving the legacy file alone", (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-web-config-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    fs.rmSync(temp, { recursive: true, force: true });
+  });
+  process.env.PI_CODING_AGENT_DIR = path.join(temp, "agent");
+  fs.mkdirSync(process.env.PI_CODING_AGENT_DIR);
+  const legacy = path.join(temp, "web-search.json");
+  const actual = path.join(process.env.PI_CODING_AGENT_DIR, "web-search.json");
+  fs.writeFileSync(legacy, "{}");
+  fs.writeFileSync(actual, '{"workflow":"none"}');
+  const backups = backupConfigFiles({ configPaths: { piWebAccess: legacy, piAgentDir: path.join(temp, "default") } },
+    path.join(temp, "backups"));
+  assert.deepEqual(backups.map(entry => entry.file), [actual]);
+  fs.writeFileSync(actual, "{}");
+  fs.writeFileSync(legacy, '{"custom":true}');
+  restoreConfigFiles(backups);
+  assert.equal(fs.readFileSync(actual, "utf8"), '{"workflow":"none"}');
+  assert.equal(fs.readFileSync(legacy, "utf8"), '{"custom":true}');
 });
 
 test("transaction backup follows XDG_CONFIG_HOME for ask-user guidance", (t) => {
@@ -1054,16 +1232,18 @@ test("rollback recovers from an old lifecycle script's restart failure only afte
   await rollbackScriptWithRecovery({
     version: "1.2.0",
     runScript: () => { events.push("script"); throw new Error("old VBS restart failed"); },
+    validatePackages: () => events.push("packages"),
     ensurePiWebRunning: async () => events.push("relaunch"),
     validateInstalled: async (version) => events.push(`validate:${version}`),
   });
-  assert.deepEqual(events, ["script", "relaunch", "validate:1.2.0"]);
+  assert.deepEqual(events, ["script", "packages", "relaunch", "validate:1.2.0"]);
 });
 
 test("rollback preserves an old lifecycle failure when certified recovery validation also fails", async () => {
   await assert.rejects(rollbackScriptWithRecovery({
     version: "1.2.0",
     runScript: () => { throw new Error("old apply failed"); },
+    validatePackages: () => {},
     ensurePiWebRunning: async () => {},
     validateInstalled: async () => { throw new Error("identity mismatch"); },
   }), /old apply failed[\s\S]*identity mismatch/);
@@ -1088,6 +1268,33 @@ test("post-mutation failure restores and validates the previous certified releas
   assert.ok(events.includes("validate:1.0.0"));
 });
 
+test("live bridge must attest the expected release during update and recovery", async () => {
+  const current = "1.3.6";
+  const target = "1.4.0";
+  const check = (version, body) => waitForInstalledBridge(version, async (url) =>
+    new Response(url.endsWith("/api/app-update") ? body : "OK"), 1);
+  for (const invalid of ["not JSON", "null", "[]", "{}", '{"error":"identity invalid","updateAvailable":false}', '{"currentVersion":"1.2.0"}']) {
+    const versions = [];
+    const result = await runTransaction({
+      current, target,
+      waitForIdle: async () => {},
+      standaloneBusy: async () => false,
+      apply: async () => {},
+      rollback: async () => {},
+      validate: async (version) => {
+        versions.push(version);
+        await check(version, invalid);
+      },
+    });
+    assert.deepEqual(versions, [target, current]);
+    assert.equal(result.result, "recovery-required");
+    assert.match(result.error, /bridge did not become healthy/);
+  }
+  await check(target, JSON.stringify({ currentVersion: target, phase: "verifying", target }));
+  await check(current, JSON.stringify({ currentVersion: current, phase: "restoring", target }));
+  await check(current, JSON.stringify({ currentVersion: current, updateAvailable: false }));
+});
+
 test("rollback validation failure is recovery-required", async () => {
   const result = await runTransaction({
     current: "1.0.0",
@@ -1105,7 +1312,7 @@ test("rollback validation failure is recovery-required", async () => {
 });
 
 test("every material post-mutation boundary restores the previous certified release", async () => {
-  for (const boundary of ["package-reconciliation", "config-migration", "pi-web-integration", "pi-8782-backport", "extension-replacement", "restart-health", "target-validation"]) {
+  for (const boundary of ["package-reconciliation", "config-migration", "pi-web-integration", "pi-8782-backport", "native-mcp", "goal", "background", "subagents", "reasoning", "session-communication", "extension-replacement", "restart-health", "target-validation"]) {
     let restored = false;
     const result = await runTransaction({
       current: "1.0.0",
@@ -1121,4 +1328,244 @@ test("every material post-mutation boundary restores the previous certified rele
     assert.equal(result.result, "rolled-back", boundary);
     assert.equal(restored, true, boundary);
   }
+});
+test("idle requires both subagents and main or background sessions to settle", async () => {
+  const states = [
+    { runningSessionIds: [], subagentsActiveSessionIds: ["child"] },
+    { runningSessionIds: ["background"], subagentsActiveSessionIds: [] },
+    { runningSessionIds: [], subagentsActiveSessionIds: [] },
+  ];
+  await piWebIdle({
+    fetch: async () => ({ ok: true, json: async () => states.shift() }),
+    delay: async () => {},
+    listPiWebProcesses: () => [{ pid: 10 }],
+  });
+  assert.equal(states.length, 0);
+  for (const subagentsActiveSessionIds of [undefined, null, false, "busy"]) {
+    await assert.rejects(piWebIdle({
+      fetch: async () => ({ ok: true, json: async () => ({ runningSessionIds: [], subagentsActiveSessionIds }) }),
+      listPiWebProcesses: () => [],
+    }), /invalid activity response/);
+  }
+  await piWebIdle({
+    legacy: true,
+    fetch: async () => ({ ok: true, json: async () => ({ runningSessionIds: [] }) }),
+  });
+});
+
+function packageFixture(t, seed = () => {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-package-recovery-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const root = path.join(home, ".pi", "agent", "npm", "node_modules");
+  const goal = path.join(root, "@narumitw", "pi-goal");
+  const mcp = path.join(root, "pi-mcp-adapter");
+  const snapshot = path.join(home, "backup");
+  const run = (command) => spawnSync(process.execPath, [updaterModulePath, command, snapshot], {
+    encoding: "utf8", windowsHide: true, env: { ...process.env, HOME: home, USERPROFILE: home },
+  });
+  const files = [
+    [path.join(goal, "package.json"), '{"name":"@narumitw/pi-goal","version":"0.58.2"}'],
+    [path.join(mcp, "package.json"), '{"name":"pi-mcp-adapter","version":"7.0.1"}'],
+    [path.join(mcp, "index.ts"), "original MCP"],
+    [path.join(goal, "dist", "index.ts"), "original goal"],
+    [path.join(goal, "dist", "chunks", "chunk-A.ts"), "function formatStatus(goal, automaticTurnLimit"],
+    [path.join(goal, "dist", "chunks", "chunk-B.ts"), "  completionSummary: { enabled: true },"],
+    [path.join(goal, "dist", "chunks", "chunk-B.ts.pui-original"), "original settings"],
+    [path.join(goal, "dist", "index.ts.pui.json"), "manifest"],
+    [path.join(goal, "dist", "index.ts.pui-original"), "backup"],
+  ];
+  for (const [file, value] of files) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, value);
+  }
+  seed(home);
+  const result = run("snapshot-packages");
+  assert.equal(result.status, 0, result.stderr);
+  return { files, snapshot, run };
+}
+
+test("migration rejects sensitive and linked configs before either snapshot can persist them", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-guard-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const native = path.join(home, ".pi", "agent", "mcp.json");
+  const settings = path.join(home, ".pi", "agent", "settings.json");
+  fs.mkdirSync(path.dirname(native), { recursive: true });
+  fs.writeFileSync(settings, "{}");
+  const check = () => {
+    const outer = path.join(home, "outer");
+    const staged = path.join(home, "staged");
+    assert.throws(() => backupConfigFiles({ configPaths: { piSettings: settings, mcpNative: native,
+      mcpShared: path.join(home, ".config", "mcp", "mcp.json") } }, outer), /Refusing/);
+    assert.equal(fs.existsSync(outer) && fs.readdirSync(outer).length > 0, false);
+    const result = spawnSync(process.execPath, [updaterModulePath, "snapshot-packages", staged], {
+      env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: "utf8", windowsHide: true,
+    });
+    assert.equal(result.status, 1);
+    assert.doesNotMatch(result.stderr, /fixture-value/);
+    assert.equal(fs.existsSync(staged) && fs.readdirSync(staged).length > 0, false);
+  };
+  fs.writeFileSync(native, JSON.stringify({ mcpServers: { other: { env: { GITHUB_TOKEN: "fixture-value" } } } }));
+  check();
+  fs.unlinkSync(native);
+  fs.linkSync(settings, native);
+  check();
+  fs.unlinkSync(native);
+  const linked = path.join(home, ".config");
+  fs.symlinkSync(path.join(home, ".pi"), linked, process.platform === "win32" ? "junction" : "dir");
+  check();
+});
+
+test("rollback restores verified backup over credential-bearing live file while still refusing symlinks", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-restore-guard-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const native = path.join(home, ".pi", "agent", "mcp.json");
+  fs.mkdirSync(path.dirname(native), { recursive: true });
+  fs.writeFileSync(native, JSON.stringify({ mcpServers: {} }));
+  const backups = backupConfigFiles({ configPaths: { mcpNative: native } }, path.join(home, "backups"));
+  fs.writeFileSync(native, JSON.stringify({ mcpServers: { exa: { headers: { "x-api-key": "synthetic" } } } }));
+  restoreConfigFiles(backups);
+  assert.deepEqual(JSON.parse(fs.readFileSync(native, "utf8")), { mcpServers: {} });
+  const other = path.join(home, "other.json");
+  fs.writeFileSync(other, "{}");
+  fs.unlinkSync(native);
+  fs.linkSync(other, native);
+  assert.throws(() => restoreConfigFiles(backups), /Refusing linked/);
+});
+
+test("staged migration guard restores existing configs and removes newly created native MCP", (t) => {
+  let native, shared, settings;
+  const { run } = packageFixture(t, home => {
+    native = path.join(home, ".pi", "agent", "mcp.json");
+    shared = path.join(home, ".config", "mcp", "mcp.json");
+    settings = path.join(home, ".pi", "agent", "settings.json");
+    fs.mkdirSync(path.dirname(shared), { recursive: true });
+    fs.writeFileSync(shared, "original shared");
+    fs.writeFileSync(settings, "original settings");
+  });
+  for (const file of [native, shared, settings]) fs.writeFileSync(file, "changed");
+  const restored = run("restore-packages");
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.equal(fs.existsSync(native), false);
+  assert.equal(fs.readFileSync(shared, "utf8"), "original shared");
+  assert.equal(fs.readFileSync(settings, "utf8"), "original settings");
+});
+
+test("staged rollback recovers goal and MCP files including sidecars and skips replaced packages", (t) => {
+  const { files, run } = packageFixture(t);
+  for (const [file] of files.slice(2)) fs.writeFileSync(file, "failed update");
+  const introduced = files[4][0] + ".pui-original";
+  fs.writeFileSync(introduced, "new");
+  const restored = run("restore-packages");
+  assert.equal(restored.status, 0, restored.stderr);
+  for (const [file, expected] of files) assert.equal(fs.readFileSync(file, "utf8"), expected);
+  assert.equal(fs.existsSync(introduced), false);
+  fs.writeFileSync(files[1][0], '{"name":"pi-mcp-adapter","version":"8.0.0"}');
+  fs.writeFileSync(files[2][0], "other version");
+  assert.equal(run("restore-packages").status, 0);
+  assert.equal(fs.readFileSync(files[2][0], "utf8"), "other version");
+});
+
+test("package recovery rejects tampered snapshot before replay", (t) => {
+  const { files, run, snapshot } = packageFixture(t);
+  const target = path.join(snapshot, "packages.json");
+  const entries = JSON.parse(fs.readFileSync(target, "utf8"));
+  entries[0].files[0].name = "../unrelated.ts";
+  fs.writeFileSync(target, JSON.stringify(entries));
+  fs.writeFileSync(path.join(snapshot, "packages.sha256"), require("node:crypto").createHash("sha256").update(JSON.stringify(entries)).digest("hex"));
+  fs.writeFileSync(files[2][0], "unchanged");
+  assert.notEqual(run("restore-packages").status, 0);
+  assert.equal(fs.readFileSync(files[2][0], "utf8"), "unchanged");
+});
+
+test("package recovery detects a truncated inventory and reports recovery-required", async (t) => {
+  const { files, run, snapshot } = packageFixture(t);
+  const target = path.join(snapshot, "packages.json");
+  const result = await runTransaction({
+    current: "1.3.6", target: "1.4.0",
+    waitForIdle: async () => {}, standaloneBusy: async () => false,
+    apply: async () => {
+      fs.writeFileSync(files[2][0], "incomplete");
+      const entries = JSON.parse(fs.readFileSync(target, "utf8"));
+      entries[1].files.pop();
+      fs.writeFileSync(target, JSON.stringify(entries));
+      throw new Error("injected:native-mcp");
+    },
+    rollback: async () => {
+      const replay = run("restore-packages");
+      if (replay.status) throw new Error(replay.stderr);
+    },
+    validate: async () => {},
+  });
+  assert.equal(result.result, "recovery-required");
+  assert.match(result.error, /snapshot integrity/);
+  assert.equal(result.updateError, "injected:native-mcp");
+});
+
+test("only an explicit first-stage idle deferral avoids rollback", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-idle-defer-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const busy = "active Pi Web sessions appeared; update deferred without stopping them";
+  const rejected = "PUI update aborted before mutation";
+  const standalone = "standalone Pi became active; update deferred without stopping it";
+  for (const [canDefer, message, code, aborted, logFailure] of [
+    [true, busy, 75, true], [false, busy, 75, false], [true, "after stop", 75, false],
+    [true, rejected, 76, true], [false, rejected, 76, false], [true, "after stop", 76, false],
+    [true, rejected, 75, false], [true, busy, 76, false],
+    [true, standalone, 75, true], [false, standalone, 75, false],
+    [true, "standalone Pi became active; update deferred", 75, false],
+    [true, busy, 75, true, true], [true, rejected, 76, true, true],
+    [true, "after stop", 76, false, true],
+  ]) {
+    fs.writeFileSync(path.join(root, "update.sh"), `echo 'snapshot failed' >&2\necho '${message}' >&2\nexit ${code}\n`);
+    fs.writeFileSync(path.join(root, "update.ps1"), `Write-Host 'snapshot failed'\nWrite-Host '${message}'\nexit ${code}\n`);
+    const events = [];
+    const run = runTransaction({
+      current: "1.3.6", target: "1.4.0", waitForIdle: async () => {}, standaloneBusy: async () => false,
+      apply: () => runScript(root, [], { canDefer, logFile: logFailure ? root : path.join(root, "test.log") }),
+      rollback: async () => events.push("rollback"), validate: async () => events.push("validate"),
+      writeStatus: async (state) => { if (state.result) events.push(state.result); },
+    });
+    if (aborted) {
+      if (logFailure) await assert.rejects(run, /EISDIR|EPERM|EACCES/);
+      else await assert.rejects(run, code === 75 ? /deferred/ : /snapshot failed.*aborted before mutation/);
+      assert.deepEqual(events, ["aborted"]);
+    } else {
+      await run;
+      assert.deepEqual(events, ["rollback", "validate", "rolled-back"]);
+    }
+  }
+});
+
+test("rollback refuses healthy old identity with wrong installed package versions", async (t) => {
+  const { files } = packageFixture(t);
+  const modules = path.dirname(path.dirname(files[1][0]));
+  const stack = structuredClone(require("../stack.json"));
+  const globalRoot = path.join(modules, "global");
+  for (const [key, pkg] of Object.entries(stack.upstream)) {
+    if (key === "browserAutomation") continue;
+    const root = ["agentRuntime", "gui"].includes(key) ? globalRoot : modules;
+    const dir = path.join(root, pkg.npm);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: pkg.npm, version: pkg.version }));
+  }
+  const validate = () => require(updaterModulePath).validatePackageVersions(stack, globalRoot, modules);
+  const recover = (version = "1.4.0") => rollbackScriptWithRecovery({
+    version, runScript: () => { throw new Error("old VBS restart failed"); },
+    ensurePiWebRunning: async () => {}, validateInstalled: async () => {}, validatePackages: validate,
+  });
+  await recover();
+  await assert.rejects(rollbackScriptWithRecovery({
+    version: "1.4.0", runScript: () => { throw new Error("npm failed"); },
+    ensurePiWebRunning: async () => {}, validateInstalled: async () => {}, validatePackages: validate,
+  }), /npm failed/);
+  const goal = fs.readFileSync(files[0][0]);
+  fs.writeFileSync(files[0][0], '{"name":"@narumitw/pi-goal","version":"0.0.0"}');
+  await assert.rejects(recover(), /pi-goal/);
+  fs.writeFileSync(files[0][0], goal);
+  // Historical compositions still certify their adapter even when the target has retired it.
+  stack.upstream.mcpAdapter = { npm: "pi-mcp-adapter", version: "2.29.0" };
+  stack.piPackages.push("npm:pi-mcp-adapter@2.29.0");
+  await assert.rejects(recover("1.3.6"), /pi-mcp-adapter/);
+  fs.writeFileSync(files[1][0], '{"name":"pi-mcp-adapter","version":"2.29.0"}');
+  await recover("1.3.6");
 });

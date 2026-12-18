@@ -12,6 +12,15 @@ const codeOnly = (content) => content.split(/\r?\n/).filter((line) => !/^\s*#/.t
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const unixEntryPoints = ["install.sh", "update.sh", "uninstall.sh", "doctor.sh"];
 
+test("install, update and doctor use the effective web config on both platforms", () => {
+  for (const entry of ["install", "update", "doctor"]) {
+    assert.match(read(entry + ".ps1"), /\$piWebAccess = .*resolve-web-config-path.*configPaths\.piWebAccess.*configPaths\.piAgentDir/);
+    assert.match(read(entry + ".sh"), /PI_WEB_ACCESS=.*resolve-web-config-path.*configPaths\.piWebAccess.*configPaths\.piAgentDir/);
+  }
+  assert.match(read("update.ps1"), /"validate" \$piWebAccess/);
+  assert.match(read("update.sh"), /validate "\$PI_WEB_ACCESS"/);
+});
+
 test("Unix entry points are executable in Git", () => {
   const result = spawnSync("git", ["ls-files", "--stage", "--", ...unixEntryPoints], {
     cwd: repoRoot,
@@ -122,24 +131,52 @@ test("updaters delegate to the shared transaction worker and retain only model r
   assert.match(powershell, /modelsExit/);
 });
 
+test("PowerShell retirement handles mixed package strings and object registrations", (t) => {
+  const shell = process.platform === "win32" ? "powershell.exe" : "pwsh";
+  if (process.platform !== "win32" && spawnSync(shell, ["-Version"]).error?.code === "ENOENT") {
+    return t.skip("PowerShell unavailable");
+  }
+  const script = read("update.ps1");
+  const start = script.indexOf("$installedPackages = @()");
+  const end = script.indexOf("foreach ($spec in @($Stack.piPackages))", start);
+  assert.ok(start > 0 && end > start);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-retire-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const custom = { source: "npm:example", extensions: ["./extension.ts"] };
+  const packages = [custom, "npm:pi-mcp-adapter@7.0.1", "npm:other", "npm:@sting8k/pi-vcc"];
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ packages }));
+  const probe = [
+    '$ErrorActionPreference = "Stop"',
+    '$piSettings = "settings.json"',
+    '$Stack = Get-Content $env:TEST_STACK -Raw | ConvertFrom-Json',
+    'function Invoke-PiBounded($PiArgs) { Add-Content calls.txt ($PiArgs -join " "); return @{ exit = 0 } }',
+    script.slice(start, end),
+    'if ($installedPackages[0].source -ne "npm:example" -or $installedPackages -notcontains "npm:other") { throw "lost custom package" }',
+  ].join("\n");
+  const result = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(probe, "utf16le").toString("base64")], {
+    cwd: dir, env: { ...process.env, TEST_STACK: path.join(repoRoot, "stack.json") }, windowsHide: true, encoding: "utf8", timeout: 15000,
+  });
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(dir, "calls.txt"), "utf8").trim().split(/\r?\n/), [
+    "remove npm:@sting8k/pi-vcc", "remove npm:pi-mcp-adapter",
+  ]);
+});
+
 test("updaters reconcile the exact managed Playwright MCP definition before validation", () => {
   for (const file of ["update.ps1", "update.sh"]) {
     const content = read(file);
-    const reconciliation = content.indexOf("set-server");
+    const reconciliation = content.indexOf("apply-mcp");
     const migrationBoundary = content.indexOf("config-migration");
 
     assert.notEqual(reconciliation, -1, `${file}: missing MCP reconciliation`);
     assert.ok(reconciliation < migrationBoundary, `${file}: MCP reconciliation must precede the migration boundary`);
     assert.match(content, /mcpShared|MCP_SHARED/, `${file}: shared MCP config path`);
-    assert.match(content, /mcp\.serverName/, `${file}: managed MCP server name`);
+    assert.match(content, /configPaths\.mcpNative/, `${file}: native MCP path`);
   }
 });
 
-test("Windows updater passes MCP JSON through a file for Windows PowerShell compatibility", () => {
-  const content = read("update.ps1");
-  assert.match(content, /WriteAllText\(\$mcpDefFile, \$mcpDef/);
-  assert.match(content, /"@\$mcpDefFile"/);
-  assert.doesNotMatch(content, /"set-server"[^\r\n]*\$mcpDef(?:\s|$)/);
+test("Windows updater passes MCP paths to the helper without inline JSON", () => {
+  assert.match(read("update.ps1"), /node \$Lib "apply-mcp" \$mcpNative \$mcpShared \$piSettings/);
 });
 
 test("installer completion text names the retained PUI integration", () => {
@@ -330,6 +367,95 @@ test("introducing staged updates locally roll back all managed prompt artifacts"
   assert.match(subagentsPatch, /writeFileSync\(path\.join\(stateDir, "guard-ready"\)/, "subagents guard writes its ready marker");
 });
 
+test("install and update refuse unverified or busy subagents, allowing the old Web response only on the legacy version", (t) => {
+  const psShell = process.platform === "win32" ? "powershell.exe" : "pwsh";
+  const hasPs = process.platform === "win32" || spawnSync(psShell, ["-Version"]).error?.code !== "ENOENT";
+  for (const name of ["install", "update"]) {
+    const powershell = read(name + ".ps1");
+    assert.match(powershell, /subagentsActiveSessionIds/);
+    assert.match(powershell, /0\.8\.11/);
+    const code = read(name + ".sh").match(/node -e '([^'\n]*subagentsActiveSessionIds[^'\n]*)'/)[1];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-activity-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "package.json");
+    const status = (version, values) => {
+      fs.writeFileSync(file, JSON.stringify({ version }));
+      return spawnSync(process.execPath, ["-e", code, JSON.stringify({ runningSessionIds: [], ...values }), file]).status;
+    };
+    assert.equal(status("0.8.11", {}), 0);
+    assert.equal(status("0.22.2", {}), 2);
+    assert.equal(status("0.22.2", { subagentsActiveSessionIds: null }), 2);
+    assert.equal(status("0.22.2", { subagentsActiveSessionIds: [] }), 0);
+    assert.equal(status("0.22.2", { subagentsActiveSessionIds: ["pending"] }), 75);
+
+    if (hasPs) {
+      const startMarker = 'Invoke-RestMethod "';
+      const startIdx = powershell.indexOf(startMarker);
+      const catchLineEnd = powershell.indexOf("\n", powershell.indexOf("could not verify Pi Web idle state", startIdx));
+      const blockEnd = name === "install"
+        ? powershell.indexOf("\n}", catchLineEnd)
+        : powershell.indexOf("Start-Sleep -Seconds 2", catchLineEnd);
+      assert.ok(startIdx > 0 && catchLineEnd > startIdx && blockEnd > catchLineEnd, `${name}.ps1: activity block extractable`);
+      const activityCheck = powershell.slice(catchLineEnd + 1, blockEnd);
+      const pkgDir = path.join(dir, "global", "@agegr", "pi-web");
+      const pkgFile = path.join(pkgDir, "package.json");
+      const runPs = (runningExpr, pkgContent) => {
+        fs.rmSync(path.join(dir, "global"), { recursive: true, force: true });
+        if (pkgContent !== undefined) {
+          fs.mkdirSync(pkgDir, { recursive: true });
+          fs.writeFileSync(pkgFile, pkgContent);
+        }
+        const probe = [
+          '$ErrorActionPreference = "Stop"',
+          '$stopPhase = $false',
+          '$deferredIdle = $false',
+          '$env:PUI_CAN_DEFER_IDLE = "1"',
+          `function npm { return '${path.join(dir, "global").replaceAll("'", "''")}' }`,
+          `$runningState = ${runningExpr}`,
+          name === "update" ? "while ($true) {" : "",
+          activityCheck,
+          name === "update" ? "}" : "",
+          'Write-Output "IDLE_OK"',
+        ].join("\n");
+        return spawnSync(psShell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(probe, "utf16le").toString("base64")], {
+          cwd: dir, encoding: "utf8", windowsHide: true, timeout: 15000,
+        });
+      };
+
+      const nullRes = runPs("$null", undefined);
+      assert.equal(nullRes.status, 1, `${name}.ps1 null response: ${nullRes.stdout}${nullRes.stderr}`);
+      assert.match(nullRes.stdout + nullRes.stderr, /invalid activity response/, `${name}.ps1 null response message`);
+
+      const missingPkgRes = runPs("[pscustomobject]@{ runningSessionIds = @() }", undefined);
+      assert.equal(missingPkgRes.status, 1, `${name}.ps1 missing package.json: ${missingPkgRes.stdout}${missingPkgRes.stderr}`);
+      assert.match(missingPkgRes.stdout + missingPkgRes.stderr, /invalid activity response/, `${name}.ps1 missing package.json message`);
+      assert.doesNotMatch(missingPkgRes.stdout + missingPkgRes.stderr, /ItemNotFoundException|Cannot find path/, `${name}.ps1 missing package.json must not throw`);
+
+      const corruptPkgRes = runPs("[pscustomobject]@{ runningSessionIds = @() }", "{");
+      assert.equal(corruptPkgRes.status, 1, `${name}.ps1 corrupt package.json: ${corruptPkgRes.stdout}${corruptPkgRes.stderr}`);
+      assert.match(corruptPkgRes.stdout + corruptPkgRes.stderr, /invalid activity response/, `${name}.ps1 corrupt package.json message`);
+
+      const legacyRes = runPs("[pscustomobject]@{ runningSessionIds = @() }", JSON.stringify({ version: "0.8.11" }));
+      assert.equal(legacyRes.status, 0, `${name}.ps1 0.8.11 fallback: ${legacyRes.stdout}${legacyRes.stderr}`);
+      assert.match(legacyRes.stdout, /IDLE_OK/);
+
+      const modernMissingRes = runPs("[pscustomobject]@{ runningSessionIds = @() }", JSON.stringify({ version: "0.22.2" }));
+      assert.equal(modernMissingRes.status, 1, `${name}.ps1 0.22.2 missing field: ${modernMissingRes.stdout}${modernMissingRes.stderr}`);
+      assert.match(modernMissingRes.stdout + modernMissingRes.stderr, /invalid activity response/);
+
+      const modernNullRes = runPs("[pscustomobject]@{ runningSessionIds = @(); subagentsActiveSessionIds = $null }", JSON.stringify({ version: "0.22.2" }));
+      assert.equal(modernNullRes.status, 1, `${name}.ps1 0.22.2 null field: ${modernNullRes.stdout}${modernNullRes.stderr}`);
+
+      const modernIdleRes = runPs("[pscustomobject]@{ runningSessionIds = @(); subagentsActiveSessionIds = @() }", JSON.stringify({ version: "0.22.2" }));
+      assert.equal(modernIdleRes.status, 0, `${name}.ps1 0.22.2 idle: ${modernIdleRes.stdout}${modernIdleRes.stderr}`);
+      assert.match(modernIdleRes.stdout, /IDLE_OK/);
+
+      const modernBusyRes = runPs('[pscustomobject]@{ runningSessionIds = @(); subagentsActiveSessionIds = @("pending") }', JSON.stringify({ version: "0.22.2" }));
+      assert.equal(modernBusyRes.status, 75, `${name}.ps1 0.22.2 busy: ${modernBusyRes.stdout}${modernBusyRes.stderr}`);
+    }
+  }
+});
+
 test("staged apply rechecks Pi Web idle immediately before stopping the server", () => {
   const powershell = read("update.ps1");
   assert.ok(powershell.indexOf("/api/agent/running") < powershell.indexOf("Stop-Process"));
@@ -373,20 +499,20 @@ test("an interrupted update starts the stopped service manager and waits for hea
   const leg = (OS_NAME, expectations) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-recover-"));
     const binDir = path.join(dir, "bin");
-    const calls = path.join(dir, "calls.txt");
-    const spawned = path.join(dir, "pids.txt");
-    const server = path.join(dir, "server.js");
-    const probe = path.join(dir, "probe.sh");
-    const plist = path.join(dir, "com.pui.piweb.plist");
+    const fixture = (file) => path.join(dir, file).replaceAll(path.sep, "/");
+    const calls = fixture("calls.txt");
+    const spawned = fixture("pids.txt");
+    const server = fixture("server.js");
+    const probe = fixture("probe.sh");
+    const plist = fixture("com.pui.piweb.plist");
     fs.mkdirSync(binDir, { recursive: true });
     const port = spawnSync(process.execPath, ["-e", "const s=require('net').createServer();s.listen(0,()=>{console.log(s.address().port);s.close()})"], { encoding: "utf8" }).stdout.trim();
-    fs.writeFileSync(server, "require('http').createServer((q,s)=>{s.writeHead(200);s.end('ok')}).listen(Number(process.argv[2]),'127.0.0.1')\n");
+    fs.writeFileSync(server, "require('fs').appendFileSync(process.argv[3],process.pid+'\\n');require('http').createServer((q,s)=>{s.writeHead(200);s.end('ok')}).listen(Number(process.argv[2]),'127.0.0.1')\n");
     const stub = [
       "#!/usr/bin/env bash",
       `printf '%s\\n' "$*" >>"${calls}"`,
       '[ "$1" = print ] && exit 1',
-      `node "${server}" "${port}" >/dev/null 2>&1 &`,
-      `printf '%s\\n' "$!" >>"${spawned}"`,
+      `node "${server}" "${port}" "${spawned}" >/dev/null 2>&1 &`,
       `for _ in $(seq 1 50); do curl -sf --max-time 1 "http://127.0.0.1:${port}" >/dev/null 2>&1 && break; sleep 0.1; done`,
       "exit 0",
       "",
@@ -412,7 +538,8 @@ test("an interrupted update starts the stopped service manager and waits for hea
       "",
     ].join("\n"));
     try {
-      const result = spawnSync("bash", [probe], { encoding: "utf8", env: { ...process.env, PATH: `${binDir}:${process.env.PATH}`, OS_NAME } });
+      const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles, "Git", "bin", "bash.exe") : "bash";
+      const result = spawnSync(bash, [probe], { encoding: "utf8", env: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, OS_NAME } });
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /recovered=1/, `${OS_NAME}: recovery must reach health`);
       const recorded = fs.readFileSync(calls, "utf8");
@@ -476,7 +603,9 @@ test("Unix Pi Web detection matches the installed package and the npm bin shim",
 
 test("updater process helpers never spawn visible console windows on Windows", () => {
   const updater = fs.readFileSync(path.join(repoRoot, "lib", "pui-updater.js"), "utf8");
-  const spawnLines = updater.split(/\r?\n/).filter((line) => line.includes("spawnSync("));
+  // Keep each invocation separate, joining an options object that opens at EOL.
+  const spawnLines = updater.split(/spawnSync\(/).slice(1).map(call =>
+    call.replace(/, \{\r?\n[ \t]*/, ", { ").split(/\r?\n/, 1)[0]);
   assert.ok(spawnLines.length > 0, "expected spawnSync call sites in pui-updater.js");
   for (const line of spawnLines) assert.match(line, /windowsHide:\s*true/, line.trim());
 });
@@ -526,7 +655,7 @@ test("installers refuse to replace shared runtimes without both idle gates", () 
     const content = read(file);
     const piWebIdle = content.indexOf("/api/agent/running");
     const stop = file.endsWith(".ps1") ? content.indexOf("Stop-Process") : content.indexOf("if ! stop_existing_piweb_autostart");
-    const standalone = content.indexOf("standalone-busy");
+    const standalone = content.lastIndexOf("standalone-busy");
     const mutation = file.endsWith(".ps1")
       ? content.indexOf('Invoke-Npm -NpmArgs @("install"', stop)
       : content.indexOf("npm install -g", stop);
@@ -539,7 +668,7 @@ test("staged apply rechecks standalone Pi after stopping Pi Web and before packa
   for (const file of ["update.ps1", "update.sh"]) {
     const content = read(file);
     const stop = content.indexOf(file.endsWith(".ps1") ? "Stop-Process" : 'launchctl unload "$PLIST"');
-    const standalone = content.indexOf("standalone-busy");
+    const standalone = content.lastIndexOf("standalone-busy");
     const mutation = content.indexOf("npm install -g", stop);
     assert.ok(stop < standalone && standalone < mutation, file);
   }
@@ -548,25 +677,54 @@ test("staged apply rechecks standalone Pi after stopping Pi Web and before packa
 test("standalone Pi idle gate drops the detached worker's installed-identity requirement", () => {
   for (const file of ["install.ps1", "update.ps1"]) {
     const content = codeOnly(read(file));
-    const neutralized = content.indexOf("Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY");
-    const standalone = content.indexOf("standalone-busy");
-    assert.ok(neutralized !== -1, `${file}: the identity requirement must be cleared before the gate`);
+    const scope = file === "update.ps1" ? content.slice(content.indexOf("$stagedRun = $true")) : content;
+    const neutralized = scope.indexOf("Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY");
+    const firstUpdater = scope.indexOf("pui-updater.js");
+    const standalone = scope.indexOf("standalone-busy");
+    assert.ok(neutralized !== -1, `${file}: the identity requirement must be cleared before any pui-updater.js call`);
+    assert.ok(firstUpdater !== -1 && neutralized < firstUpdater, `${file}: clearing must precede the first pui-updater.js call (including snapshot-packages/restore-packages)`);
     assert.ok(neutralized < standalone, `${file}: clearing must precede the standalone gate`);
   }
   for (const file of ["install.sh", "update.sh"]) {
     const content = codeOnly(read(file));
-    const neutralized = content.indexOf("env -u PUI_REQUIRE_INSTALLED_IDENTITY");
-    const standalone = content.indexOf("standalone-busy");
-    assert.ok(neutralized !== -1, `${file}: the identity requirement must be cleared before the gate`);
-    assert.ok(neutralized < standalone, `${file}: clearing must precede the standalone gate`);
+    if (file === "update.sh") {
+      const scope = content.slice(content.indexOf('if [ "${1:-}" = "--apply-staged" ]; then shift; fi'));
+      const neutralized = scope.indexOf("unset PUI_REQUIRE_INSTALLED_IDENTITY");
+      const firstUpdater = scope.indexOf("pui-updater.js");
+      assert.ok(neutralized !== -1, `${file}: the identity requirement must be unset on entering staged-apply mode`);
+      assert.ok(firstUpdater !== -1 && neutralized < firstUpdater, `${file}: unset must precede the first pui-updater.js call (including snapshot-packages/restore-packages)`);
+    } else {
+      const neutralized = content.indexOf("env -u PUI_REQUIRE_INSTALLED_IDENTITY");
+      const firstUpdater = content.indexOf("pui-updater.js");
+      assert.ok(neutralized !== -1, `${file}: the identity requirement must be cleared before the gate`);
+      assert.ok(firstUpdater !== -1 && neutralized < firstUpdater, `${file}: clearing must precede the first pui-updater.js call`);
+    }
   }
 });
 
-test("uninstall preserves a Playwright entry with user-modified lifecycle or direct tools", () => {
-  for (const file of ["uninstall.ps1", "uninstall.sh"]) {
-    const content = read(file);
-    assert.match(content, /lifecycle/);
-    assert.match(content, /directTools/);
+test("uninstall preserves native Playwright entries with user-modified exposure or tools", (t) => {
+  const { serverName, command, args, exposure, toolExposure } = require("../stack.json").mcp;
+  const server = { command, args, exposure, toolExposure };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-native-removal-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const [i, playwright] of [
+    server,
+    { ...server, exposure: "direct" },
+    { ...server, toolExposure: { ...toolExposure, browser_click: "deferred" } },
+    { ...server, extra: true },
+  ].entries()) {
+    const file = path.join(dir, i + ".json");
+    const other = { command: "example" };
+    const original = JSON.stringify({ mcpServers: { playwright, other } });
+    fs.writeFileSync(file, original);
+    const result = spawnSync(process.execPath, ["lib/pui-config.js", "remove-server", file, serverName], { cwd: repoRoot });
+    assert.equal(result.status, i ? 2 : 0);
+    const current = fs.readFileSync(file, "utf8");
+    if (i) assert.equal(current, original);
+    else assert.deepEqual(JSON.parse(current), { mcpServers: { other } });
+    const backups = fs.readdirSync(dir).filter(name => name.startsWith(i + ".json.pui-backup-"));
+    assert.equal(backups.length, 1);
+    assert.equal(fs.readFileSync(path.join(dir, backups[0]), "utf8"), original);
   }
 });
 
@@ -584,14 +742,9 @@ test("uninstall preserves drifted autostart entries and removes only canonical e
   assert.match(powershell, /complete canonical|exact.*shape|canonical/i);
 });
 
-test("doctor treats missing or drifted MCP footer status as a failure with detail", () => {
+test("doctor fails on missing or drifted native MCP configuration", () => {
   for (const file of ["doctor.sh", "doctor.ps1"]) {
-    const content = read(file);
-    const footer = content.indexOf("MCP footer status");
-    assert.notEqual(footer, -1, `${file}: footer status diagnostic`);
-    const section = content.slice(Math.max(0, footer - 500), footer + 500);
-    assert.match(section, /FAIL/);
-    assert.match(section, /does not match stack\.json|mismatch|missing/i);
+    assert.match(read(file), /verify-mcp[\s\S]{0,400}Playwright MCP[\s\S]{0,100}FAIL/);
   }
 });
 
@@ -606,28 +759,46 @@ test("doctor verifies the installed Pi Web runtime instead of its dependency dec
 
 test("Unix install always stops a detected Pi Web process before package mutation", () => {
   const install = read("install.sh");
-  const stopPhase = install.slice(install.indexOf("stop_existing_piweb_autostart"), install.indexOf("standalone-busy"));
+  const stopPhase = install.slice(install.indexOf("stop_existing_piweb_autostart"), install.lastIndexOf("standalone-busy"));
   assert.doesNotMatch(stopPhase, /if has_cmd pi-web/);
   assert.match(stopPhase, /stop_piweb_processes/);
   assert.match(stopPhase, /piweb_running[\s\S]*install aborted/);
 });
 
-test("uninstall backs up MCP JSON before removing its owned server", () => {
+test("uninstall delegates native Playwright ownership and backup to remove-server", () => {
   for (const file of ["uninstall.sh", "uninstall.ps1"]) {
     const content = read(file);
-    const removal = content.slice(content.indexOf("removing PUI-managed 'playwright'"));
-    assert.match(removal.slice(0, 700), /backup/);
-    assert.match(removal.slice(0, 700), /remove-server/);
+    assert.match(content, /remove-server.*(?:mcpNative|MCP_NATIVE).*mcp\.serverName/);
+    assert.doesNotMatch(content, /mcpShared|MCP_SHARED/);
+    assert.match(content, /remove-server[\s\S]{0,180}(?:-eq 2)[\s\S]{0,100}preserving/);
   }
 });
 
-test("MCP lifecycle paths apply and verify the hybrid Playwright tool policy", () => {
-  for (const file of ["install.ps1", "install.sh", "update.ps1", "update.sh", "doctor.ps1", "doctor.sh"]) {
-    const content = read(file);
-    assert.match(content, /directTools/, `${file}: direct tools`);
+test("MCP backup safety checks precede snapshots, backups and mutations", () => {
+  for (const phase of ["install", "update", "uninstall"]) {
+    for (const ext of ["ps1", "sh"]) {
+      const file = phase + "." + ext;
+      const script = codeOnly(read(file));
+      const guard = script.indexOf("assert-safe-mcp-backup");
+      const backup = script.search(/[" ]backup[" ]|[" ]snapshot[" ]|snapshot-packages/);
+      assert.ok(guard > 0 && guard < backup, file);
+      const check = script.slice(guard, guard + 450);
+      assert.match(check, /mcpNative|MCP_NATIVE/, file);
+      assert.match(check, /piSettings|PI_SETTINGS|settingsFile|settings_file/, file);
+      if (phase !== "uninstall") assert.match(check, /mcpShared|MCP_SHARED/, file);
+      assert.match(check, /exit 1|throw /, file);
+    }
   }
-  for (const file of ["install.ps1", "install.sh", "doctor.ps1", "doctor.sh"]) {
-    assert.match(read(file), /disableProxyTool/, `${file}: disabled proxy detection`);
+});
+
+test("MCP lifecycle paths preflight before mutation and verify native Playwright", () => {
+  for (const file of ["install.ps1", "install.sh", "update.ps1", "update.sh"]) {
+    const content = codeOnly(read(file));
+    const preflight = content.indexOf("preflight-mcp");
+    assert.ok(preflight > 0 && preflight < content.search(/npm install -g|Invoke-Npm -NpmArgs @\("install","-g"/), file);
+    assert.match(content, /apply-mcp[\s\S]{0,240}verify-mcp/, file);
+    assert.match(content, /preflight-mcp[\s\S]{0,240}exit 1/, file);
+    assert.match(content, /configPaths\.mcpNative/, file);
   }
 });
 
@@ -802,4 +973,202 @@ test("lifecycle scripts stop only the installed Pi Web package", () => {
     const content = read(file);
     assert.match(content, /node_modules.*@agegr.*pi-web/);
   }
+});
+
+test("goal drift blocks activation and the retired adapter patch is absent", () => {
+  for (const ext of ["sh", "ps1"]) {
+    for (const phase of ["install", "update", "doctor", "uninstall"]) {
+      const s = codeOnly(read(phase + "." + ext));
+      assert.doesNotMatch(s, /pui-mcp-adapter-patch|mcpFooterStatus|disableProxyTool/);
+      const op = phase === "doctor" ? "verify" : "remove";
+      const offset = s.indexOf("pui-goal-patch.js");
+      assert.ok(offset > 0, phase + " goal");
+      const invocation = s.slice(offset, offset + 850);
+      assert.match(invocation, new RegExp(`(?:pui-goal-patch[.]js"[)]?|[$]goalPatchScript) ${op}\\b`));
+      assert.doesNotMatch(invocation, /(?:pui-goal-patch[.]js"|[$]goalPatchScript) apply/);
+      if (phase === "install" || phase === "update") {
+        assert.match(invocation, /verify/);
+        assert.match(invocation, /exit 1/);
+      }
+      if (op === "verify") assert.match(invocation, /FAIL/);
+    }
+    const update = read("update." + ext);
+    for (const point of ["config-migration", "goal-patch", "background-tasks-patch", "subagents-patch"]) {
+      assert.ok(update.includes((ext === "sh" ? "pui_fail " : 'Assert-NoInjectedFailure "') + point));
+    }
+    assert.ok(update.indexOf("snapshot-packages") > 0 && update.indexOf("snapshot-packages") < update.indexOf("npm install -g"));
+    assert.match(update, /restore-packages/);
+    assert.match(read("uninstall." + ext), /remove-server/);
+  }
+});
+test("full uninstall only requests configured packages and propagates Pi and npm failures", () => {
+  const shell = read("uninstall.sh");
+  const ps = read("uninstall.ps1");
+  for (const s of [shell, ps]) assert.match(s, /configPaths.piSettings/);
+  assert.doesNotMatch(shell, /pi remove .*\|\| true/);
+  assert.match(ps, /& pi remove .*\r?\n\s*if \(\$LASTEXITCODE -ne 0\)/);
+  assert.equal(ps.match(/& npm uninstall .*\r?\n\s*if \(\$LASTEXITCODE -ne 0\)/g)?.length, 2);
+});
+
+test("legacy workers wait for subagent idle and newer workers defer before snapshot replay", () => {
+  for (const file of ["update.sh", "update.ps1"]) {
+    const s = read(file);
+    assert.match(s, /PUI_CAN_DEFER_IDLE/);
+    assert.match(s, /(?:sleep 2|Start-Sleep -Seconds 2)/);
+    assert.match(s, /(?:DEFERRED_IDLE|deferredIdle)/);
+  }
+});
+
+test("a busy standalone process is detected before shutdown and rechecked after shutdown", () => {
+  for (const file of ["update.sh", "update.ps1", "install.sh", "install.ps1"]) {
+    const s = codeOnly(read(file));
+    const stop = s.indexOf(file.endsWith("ps1") ? "Stop-Process" : file === "update.sh" ? 'launchctl unload "$PLIST"' : "if ! stop_existing_piweb_autostart");
+    assert.ok(s.indexOf("standalone-busy") >= 0 && s.indexOf("standalone-busy") < stop && stop < s.lastIndexOf("standalone-busy"), file);
+  }
+});
+
+test("staged update preflight cannot restore packages before mutation", () => {
+  for (const file of ["update.sh", "update.ps1"]) {
+    const s = read(file);
+    assert.match(s, /PUI update aborted before mutation/);
+    assert.match(s, /exit 76/);
+    assert.match(s, /(?:PACKAGES_MUTATED|packagesMutated)/);
+  }
+});
+
+test("staged preflight waits for legacy workers, defers for current workers and never replays live artifacts", () => {
+  const source = read("update.sh");
+  const segment = (start, end) => {
+    const i = source.indexOf(start), j = source.indexOf(end, i);
+    assert.ok(i >= 0 && j > i);
+    return source.slice(i, j);
+  };
+  const probe = [
+    "set -e",
+    "rm() { :; }",
+    "sleep() { :; }",
+    "node() { echo unexpected-replay; exit 99; }",
+    "restore_background_patch_on_exit() { echo unexpected-replay; exit 99; }",
+    "recover_piweb_service() { echo unexpected-restart; exit 98; }",
+    "piweb_running() { return 0; }",
+    'curl() { [ "$CASE" != unavailable ]; }',
+    "calls=0",
+    'env() { calls=$((calls+1)); if [ "$CASE" = busy ] && [ "$calls" = 1 ]; then return 75; fi; return 0; }',
+    segment("reject_preflight() {", "trap reject_preflight EXIT"),
+    segment("finish_update_on_exit() {", 'package_dir="$(mktemp'),
+    '[ "$CASE" != backup ] || exit 1',
+    'node() { if [ "$1" != -e ]; then echo unexpected-replay; exit 99; fi; [ "$CASE" != malformed ]; }',
+    segment("# Final fail-safe idle check", "STOP_PHASE=1"),
+    'echo "ready after $calls probes"',
+    "trap - EXIT",
+  ].join("\n");
+  const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles, "Git", "bin", "bash.exe") : "bash";
+  for (const current of ["0", "1"]) {
+    for (const scenario of ["busy", "backup", "malformed", "unavailable"]) {
+      const result = spawnSync(bash, ["-s"], { input: probe, encoding: "utf8", timeout: 10000,
+        env: { ...process.env, CASE: scenario, PUI_CAN_DEFER_IDLE: current } });
+      const output = result.stdout + result.stderr;
+      assert.doesNotMatch(output, /unexpected-/);
+      if (scenario === "busy") {
+        assert.equal(result.status, current === "1" ? 75 : 0, output);
+        assert.match(output, current === "1" ? /standalone Pi became active/ : /ready after 2 probes/);
+      } else {
+        assert.equal(result.status, current === "1" ? 76 : 1, output);
+        if (current === "1") assert.match(output, /PUI update aborted before mutation/);
+      }
+    }
+  }
+});
+
+test("update.sh stops the service manager on every post-stop retry and keeps AUTOSTART_CONFIGURED sticky", (t) => {
+  const source = read("update.sh");
+  const start = source.indexOf("# Final fail-safe idle check");
+  const end = source.indexOf("PACKAGES_MUTATED=1", start);
+  assert.ok(start > 0 && end > start);
+  const stopBlock = source.slice(start, end);
+  const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles, "Git", "bin", "bash.exe") : "bash";
+
+  for (const osName of ["macOS", "Linux"]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-post-stop-mgr-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const plist = path.join(dir, "com.pui.piweb.plist").replaceAll(path.sep, "/");
+    fs.writeFileSync(plist, "<plist/>");
+    const input = [
+      "set -euo pipefail",
+      `OS_NAME=${osName}`,
+      'PLIST_LABEL="com.pui.piweb"',
+      `PLIST="${plist}"`,
+      'SERVICE_NAME="pui-piweb"',
+      'PIWEB_URL="http://127.0.0.1:3999"',
+      'SCRIPT_DIR="."',
+      'GLOBAL_ROOT="."',
+      'LIB=fixture MCP_NATIVE=fixture MCP_SHARED=fixture PI_SETTINGS=fixture package_dir=fixture',
+      'jget() { echo fixture; }',
+      'back_up_config() { :; }',
+      'node() { if [ "$1" = -e ]; then command node "$@"; else case "$2" in resolve-*) echo fixture ;; snapshot-packages|preflight-mcp|validate) return 0 ;; *) return 1 ;; esac; fi; }',
+      "AUTOSTART_CONFIGURED=0",
+      "PIWEB_STOPPED=0",
+      "STOP_PHASE=0",
+      "DEFERRED_IDLE=0",
+      "calls=0",
+      "web=1",
+      "loaded=1",
+      "piweb_running() { [ \"$web\" = 1 ]; }",
+      'stop_piweb_processes() { echo "stop_proc"; web=0; }',
+      'launchctl() { if [ "$1" = print ]; then [ "$loaded" = 1 ]; return; fi; echo "launchctl:$1"; loaded=0; web=0; }',
+      'systemctl() { if [ "$2" = is-enabled ]; then return 0; fi; echo "systemctl:$2"; web=0; }',
+      'env() { calls=$((calls+1)); if [ "$calls" -eq 2 ]; then return 75; fi; return 0; }',
+      'sleep() { echo "sleep"; web=1; loaded=1; }',
+      'curl() { echo \'{"runningSessionIds":[],"subagentsActiveSessionIds":[]}\'; }',
+      stopBlock,
+      'echo "done:$AUTOSTART_CONFIGURED"',
+    ].join("\n");
+    const result = spawnSync(bash, ["-s"], { input, encoding: "utf8", timeout: 10000 });
+    assert.equal(result.status, 0, `${osName}: ${result.stdout}${result.stderr}`);
+    const events = result.stdout.trim().split(/\r?\n/);
+    const expectedStop = osName === "macOS" ? "launchctl:unload" : "systemctl:stop";
+    assert.equal(events.filter((e) => e === expectedStop).length, 2, `${osName}: service manager must be stopped on both iterations: ${events.join(", ")}`);
+    assert.ok(events.indexOf("sleep") < events.lastIndexOf(expectedStop), `${osName}: second service stop must occur after the standalone-busy wait`);
+    assert.equal(events.at(-1), "done:1", `${osName}: AUTOSTART_CONFIGURED must remain sticky`);
+  }
+});
+
+test("lifecycle parity: snapshot cleanup, retire output, goal-patch stderr, gate tags, and doctor goal PASS", () => {
+  const updateSh = read("update.sh");
+  assert.ok(
+    updateSh.indexOf('PACKAGE_SNAPSHOT="$package_dir"') > 0 &&
+    updateSh.indexOf('PACKAGE_SNAPSHOT="$package_dir"') < updateSh.indexOf('snapshot-packages "$package_dir"'),
+    "update.sh: assign PACKAGE_SNAPSHOT before snapshot-packages",
+  );
+  assert.doesNotMatch(updateSh, /rm -rf -- "\$PACKAGE_SNAPSHOT" "\$BACKGROUND_SNAPSHOT"/, "update.sh: guard empty snapshot vars before rm -rf");
+
+  const updatePs = read("update.ps1");
+  assert.ok(
+    updatePs.indexOf("$packageSnapshot = $packageDir") > 0 &&
+    updatePs.indexOf("$packageSnapshot = $packageDir") < updatePs.indexOf("snapshot-packages $packageDir"),
+    "update.ps1: assign $packageSnapshot before snapshot-packages",
+  );
+  assert.match(updatePs, /Remove-Item -LiteralPath \$packageSnapshot -Recurse -Force -ErrorAction SilentlyContinue/, "update.ps1: ignore cleanup errors when removing packageSnapshot");
+  const goalBlock = updatePs.slice(updatePs.indexOf("$goalPatchScript ="), updatePs.indexOf('Assert-NoInjectedFailure "goal-patch"'));
+  assert.doesNotMatch(goalBlock, /remove 2>&1 \| Out-Null/, "update.ps1: preserve stderr on pui-goal-patch.js remove");
+  assert.doesNotMatch(goalBlock, /throw "pi-goal legacy cleanup failed"/, "update.ps1: report goal patch failure with Write-Host + exit 1 instead of throw");
+  assert.match(goalBlock, /Write-Host[\s\S]*pi-goal legacy cleanup[\s\S]*-ForegroundColor Red[\s\S]*exit 1/, "update.ps1: clean goal patch failure reporting");
+
+  const installPs = read("install.ps1");
+  const retireIdx = installPs.indexOf("FAILED to retire:");
+  assert.ok(retireIdx > 0);
+  assert.match(installPs.slice(retireIdx - 220, retireIdx + 80), /\$remove\.out/, "install.ps1: print $remove.out when pi remove fails");
+  assert.match(installPs, /preflight-mcp[\s\S]{0,160}Write-Gate G2 "preservation" \$false; exit 1/, "install.ps1: emit G2 FAIL on preflight-mcp failure");
+  assert.match(installPs, /goalPatchExit -ne 0[\s\S]{0,160}Write-Gate G4 "packages" \$false; exit 1/, "install.ps1: emit G4 FAIL on legacy goal cleanup failure");
+  assert.match(installPs, /pi-goal verification failed[\s\S]{0,80}Write-Gate G4 "packages" \$false; exit 1/, "install.ps1: emit G4 FAIL on goal-patch verify failure");
+  assert.match(installPs, /apply-mcp[\s\S]{0,160}Write-Gate G7 "mcp \(config\)" \$false; exit 1/, "install.ps1: emit G7 FAIL on apply-mcp failure");
+
+  const installSh = read("install.sh");
+  assert.match(installSh, /preflight-mcp[\s\S]{0,120}gate G2 "preservation" 0; exit 1/, "install.sh: emit G2 FAIL on preflight-mcp failure");
+  assert.match(installSh, /pui-goal-patch\.js" remove[\s\S]{0,120}gate G4 "packages" 0; exit 1/, "install.sh: emit G4 FAIL on legacy goal cleanup failure");
+  assert.match(installSh, /pui-goal-patch\.js" verify[\s\S]{0,120}gate G4 "packages" 0; exit 1/, "install.sh: emit G4 FAIL on goal-patch verify failure");
+  assert.match(installSh, /apply-mcp[\s\S]{0,120}gate G7 "mcp \(config\)" 0; exit 1/, "install.sh: emit G7 FAIL on apply-mcp failure");
+
+  const doctorPs = read("doctor.ps1");
+  assert.match(doctorPs, /Status "pi-goal continuation limits"[^\n]*matches stack\.json/, "doctor.ps1: PASS message matches doctor.sh");
 });

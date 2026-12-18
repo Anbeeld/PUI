@@ -271,6 +271,7 @@ export function registerPuiSessionTitle(
   });
   pi.on("session_shutdown", () => generationController?.abort());
   pi.on("before_agent_start", (event, context) => {
+    if (event.messageType === "custom" || typeof event.prompt !== "string") return;
     if (attempted || metadataChanged || pi.getSessionName() !== undefined || hasPriorSubstantiveUserMessage(context)) return;
     const input = effectiveInput(event.prompt);
     if (!input) return;

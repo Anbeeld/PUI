@@ -4,7 +4,14 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const repoRoot = path.resolve(__dirname, "..");
+const project = path.resolve(__dirname, "..");
+const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pui-legacy-control-"));
+writeJson(path.join(repoRoot, "package.json"), { version: "1.3.6" });
+writeJson(path.join(repoRoot, "stack.json"), { upstream: {
+  agentRuntime: { npm: "@earendil-works/pi-coding-agent", version: "0.84.3" },
+  gui: { npm: "@agegr/pi-web", version: "0.8.11" },
+} });
+test.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
 
 const AGENT_LOOP_PREIMAGE = String.raw`    let firstTurn = true;
     // Check for steering messages at start (user may have typed while waiting)
@@ -167,7 +174,7 @@ function makePiWebFixture(options = {}) {
 }
 
 function helper() {
-  return require(path.join(repoRoot, "lib", "pui-pi-8782-backport.js"));
+  return require(path.join(project, "lib", "pui-pi-8782-backport.js"));
 }
 
 function artifactNames(runtime) {
@@ -375,11 +382,122 @@ test("remove preserves modified targets, backups, and manifests", (t) => {
   assert.equal(remove(manifestFixture.piWebRoot).action, "preserved");
 });
 
-test("unsupported helper constants remain tied to the current stack composition", () => {
+test("legacy helper constants remain tied to the rollback composition", () => {
   const { SUPPORTED_PI_VERSION, SUPPORTED_PI_WEB_VERSION, UPSTREAM_PR, UPSTREAM_MERGE_COMMIT } = helper();
   const stack = require(path.join(repoRoot, "stack.json"));
   assert.equal(SUPPORTED_PI_VERSION, stack.upstream.agentRuntime.version);
   assert.equal(SUPPORTED_PI_WEB_VERSION, stack.upstream.gui.version);
   assert.equal(UPSTREAM_PR, 8782);
   assert.equal(UPSTREAM_MERGE_COMMIT, "56700d42ed65a94a80af7376adb19a9298065164");
+});
+
+test("native runtime only patches virtual compaction steering and preserves drift", (t) => {
+  const { apply, verify, remove, VIRTUAL_LOOP, VIRTUAL_SESSION, NATIVE_PI_VERSION, NATIVE_PI_WEB_VERSION } = helper();
+  const { upstream } = require(path.join(project, "stack.json"));
+  const options = {
+    codingVersion: "1.10.0", coreVersion: "1.10.0", piWebVersion: "0.22.2",
+    agentLoop: "async function run() {\n" + VIRTUAL_LOOP + "\n} }",
+    agentSession: "async function prepare() {\n" + VIRTUAL_SESSION + "\n}",
+  };
+  const fixture = makePiWebFixture(options);
+  t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+  const root = fixture.piWebRoot;
+  const args = { repoRoot: project, piWebRoot: root };
+  assert.equal(verify(args).reason, "manifest-missing");
+  assert.equal(remove(root).action, "absent");
+  assert.equal(apply(args).action, "patched");
+  assert.equal(verify(args).ok, true);
+  assert.equal(apply(args).action, "already-patched");
+  const loop = path.join(fixture.coreRoot, "dist", "agent-loop.js");
+  const patched = fs.readFileSync(loop, "utf8");
+  assert.match(patched, /requestUpdate.puiVirtualCompaction && !hadPendingMessages/);
+  fs.appendFileSync(loop, "// user edit");
+  assert.equal(verify(args).ok, false);
+  assert.equal(remove(root).action, "preserved");
+  assert.equal(fs.readFileSync(loop, "utf8"), patched + "// user edit");
+  fs.writeFileSync(loop, patched);
+  assert.equal(remove(root).action, "removed");
+  assert.equal(fs.readFileSync(loop, "utf8"), options.agentLoop);
+  assert.equal(upstream.gui.version, NATIVE_PI_WEB_VERSION);
+  assert.equal(upstream.agentRuntime.version, NATIVE_PI_VERSION);
+});
+
+test("native virtual compaction steering respects one-at-a-time suppression, abort signal, and empty queue guard", async (t) => {
+  const { apply, VIRTUAL_LOOP, VIRTUAL_SESSION } = helper();
+  const options = {
+    codingVersion: "1.10.0", coreVersion: "1.10.0", piWebVersion: "0.22.2",
+    agentLoop: "async function run() {\n" + VIRTUAL_LOOP + "\n} }",
+    agentSession: "async function prepare() {\n" + VIRTUAL_SESSION + "\n}",
+  };
+  const fixture = makePiWebFixture(options);
+  t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+  assert.equal(apply({ repoRoot: project, piWebRoot: fixture.piWebRoot }).action, "patched");
+  const patchedLoop = fs.readFileSync(path.join(fixture.coreRoot, "dist", "agent-loop.js"), "utf8");
+  const bodyStart = patchedLoop.indexOf("/* pui-pi-8782-backport:agent-loop */");
+  const bodyEnd = patchedLoop.lastIndexOf("\n} }");
+  const snippet = patchedLoop.slice(bodyStart, bodyEnd) + "\n            }\n            return { currentContext, newMessages };";
+  const executeSnippet = new Function(
+    "pendingMessages", "currentContext", "newMessages", "config", "signal", "declareToolChanges", "emit",
+    `return (async () => {\n${snippet}\n})();`,
+  );
+
+  async function runCase({ initialPending, aborted, steeringReply, virtualCompaction = true }) {
+    const events = [];
+    let pollCalls = 0;
+    let declareCalls = 0;
+    const context = { messages: [], tools: [] };
+    const newMessages = [];
+    const config = {
+      model: { id: "virtual" },
+      reasoning: "off",
+      prepareRequest: async () => ({ context, puiVirtualCompaction: virtualCompaction }),
+      getSteeringMessages: async () => { pollCalls++; return steeringReply; },
+    };
+    const declareToolChanges = (_ctx, queued) => {
+      declareCalls++;
+      return queued.length > 0 ? queued : [{ role: "system", content: "unexpected synthetic tool delta" }];
+    };
+    await executeSnippet(
+      initialPending.slice(),
+      context,
+      newMessages,
+      config,
+      { aborted },
+      declareToolChanges,
+      async (event) => { events.push(event); },
+    );
+    return { events, pollCalls, declareCalls, messages: context.messages, newMessages };
+  }
+
+  const steerMsg = { role: "user", content: "steer" };
+
+  // 1. Delivers steering queued during virtual compaction when no prior pending message was delivered.
+  const delivered = await runCase({ initialPending: [], aborted: false, steeringReply: [steerMsg] });
+  assert.equal(delivered.pollCalls, 1);
+  assert.equal(delivered.declareCalls, 1);
+  assert.deepEqual(delivered.messages, [steerMsg]);
+  assert.deepEqual(delivered.newMessages, [steerMsg]);
+  assert.deepEqual(delivered.events.map((e) => e.type), ["message_start", "message_end"]);
+
+  // 2. !hadPendingMessages: suppresses a second steering poll in one-at-a-time mode.
+  const suppressed = await runCase({ initialPending: [{ role: "user", content: "already-delivered" }], aborted: false, steeringReply: [steerMsg] });
+  assert.equal(suppressed.pollCalls, 0);
+  assert.equal(suppressed.declareCalls, 0);
+  assert.deepEqual(suppressed.messages, []);
+  assert.deepEqual(suppressed.events, []);
+
+  // 3. !signal?.aborted: skips polling and delivery once aborted.
+  const abortedRun = await runCase({ initialPending: [], aborted: true, steeringReply: [steerMsg] });
+  assert.equal(abortedRun.pollCalls, 0);
+  assert.equal(abortedRun.declareCalls, 0);
+  assert.deepEqual(abortedRun.messages, []);
+  assert.deepEqual(abortedRun.events, []);
+
+  // 4. Empty queued array must not invoke declareToolChanges or emit synthetic messages.
+  const emptyQueue = await runCase({ initialPending: [], aborted: false, steeringReply: [] });
+  assert.equal(emptyQueue.pollCalls, 1);
+  assert.equal(emptyQueue.declareCalls, 0);
+  assert.deepEqual(emptyQueue.messages, []);
+  assert.deepEqual(emptyQueue.newMessages, []);
+  assert.deepEqual(emptyQueue.events, []);
 });

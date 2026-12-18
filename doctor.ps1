@@ -9,6 +9,10 @@ param()
 $ErrorActionPreference = "Continue"
 $ProgressPreference = "SilentlyContinue"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ($env:PI_CODING_AGENT_DIR) {
+  & node (Join-Path $ScriptDir "lib\pui-config.js") assert-default-profile
+  if (-not $?) { exit 1 }
+}
 $Lib = Join-Path $ScriptDir "lib\pui-config.js"
 $Stack = Get-Content (Join-Path $ScriptDir "stack.json") -Raw | ConvertFrom-Json
 
@@ -66,13 +70,13 @@ if (Test-Command pi-web) {
   Status "runtime parity" $(if ($piVer -eq $expectedPi -and $pwCA -eq $expectedPi) { "PASS" } else { "FAIL" }) "pi=$piVer pi-web=$(if ($pwCA) { $pwCA } else { 'missing' }) expected=$expectedPi"
 } else { Status "Pi Web version" "FAIL" "pi-web not on PATH"; Status "Pi Web-resolved Pi" "NOT CHECKED" ""; Status "runtime parity" "NOT CHECKED" "" }
 
-# Temporary Pi #8782 runtime backport used by Pi Web.
+# Temporary Pi virtual compaction steering patch used by Pi Web.
 $piWebRoot = if (Test-Command npm) { Join-Path (Join-Path (& npm root -g) "@agegr") "pi-web" } else { "" }
 $backportScript = Join-Path $ScriptDir "lib\pui-pi-8782-backport.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $backportScript verify $ScriptDir $piWebRoot 2>&1 | Out-Null; $backportExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-Status "Pi #8782 backport" $(if ($backportExit -eq 0) { "PASS" } else { "FAIL" }) $(if ($backportExit -eq 0) { "Pi Web runtime $($Stack.upstream.agentRuntime.version) patched" } else { "missing or drifted" })
+Status "Pi virtual compaction steering patch" $(if ($backportExit -eq 0) { "PASS" } else { "FAIL" }) $(if ($backportExit -eq 0) { "Pi Web runtime $($Stack.upstream.agentRuntime.version) patched" } else { "missing or drifted" })
 # Display-only Responses reasoning-summary compatibility patch.
 $standalonePiRoot = if (Test-Command npm) { Join-Path (& npm root -g) "@earendil-works\pi-coding-agent" } else { "" }
 $reasoningPatchScript = Join-Path $ScriptDir "lib\pui-reasoning-summary-patch.js"
@@ -89,17 +93,19 @@ Status "session communication broker" $(if ($sessionCommunicationPatchExit -eq 0
 # Pi package presence
 $piAgentDir = Expand-Path $Stack.configPaths.piAgentDir
 $piSettings = Expand-Path $Stack.configPaths.piSettings
-$piWebAccess = Expand-Path $Stack.configPaths.piWebAccess
+$piWebAccess = [string](& node $Lib "resolve-web-config-path" ([string]$Stack.configPaths.piWebAccess) ([string]$Stack.configPaths.piAgentDir))
+if ($LASTEXITCODE -ne 0 -or -not $piWebAccess) { Write-Host "  web config path resolution failed" -ForegroundColor Red; exit 1 }
+$mcpNative = Expand-Path $Stack.configPaths.mcpNative
 $mcpShared = Expand-Path $Stack.configPaths.mcpShared
 $puiModelPolicy = Expand-Path $Stack.configPaths.puiModelPolicy
 
 try {
   $piList = & pi list 2>&1
   $piListStr = $piList -join "`n"
-  foreach ($p in @("pi-subagents","pi-web-access","pi-mcp-adapter","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) {
+  foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) {
     Status "package: $p" $(if ($piListStr -match $p) { "PASS" } else { "FAIL" }) ""
   }
-} catch { foreach ($p in @("pi-subagents","pi-web-access","pi-mcp-adapter","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) { Status "package: $p" "NOT CHECKED" "" } }
+} catch { foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) { Status "package: $p" "NOT CHECKED" "" } }
 
 $askUserConfig = [string](& node $Lib "resolve-config-path" ([string]$Stack.configPaths.askUserQuestion) ([string]$Stack.askUserQuestion.configRelativePath) 2>&1 | Select-Object -Last 1)
 $askUserConfig = $askUserConfig.Trim()
@@ -123,17 +129,20 @@ if (Test-Path $piFffFeatures) {
   Status "fff feature state" $(if ($allPresent) { "PASS" } else { "WARN" }) $(if ($allPresent) { "startup notices and custom agent tools disabled" } else { "incomplete" })
 } else { Status "fff feature state" "WARN" "missing" }
 
-# pi-goal unlimited-turn configuration + status patch
+# pi-goal continuation limits and legacy patch cleanup
 $piGoalSettings = Expand-Path $Stack.configPaths.piGoal
-if (Test-Path $piGoalSettings) {
-  $goal = Get-Content $piGoalSettings -Raw | ConvertFrom-Json
-  $unlimited = $goal.continuationLimits.automaticTurns -eq $null
-  Status "pi-goal unlimited turns" $(if ($unlimited) { "PASS" } else { "WARN" }) $(if ($unlimited) { "automaticTurns=null" } else { "automaticTurns not null" })
-} else { Status "pi-goal unlimited turns" "WARN" "pi-goal.json missing" }
+$limitsFile = [System.IO.Path]::GetTempFileName()
+try {
+  $limits = $Stack.goal.continuationLimits | ConvertTo-Json -Compress
+  [System.IO.File]::WriteAllText($limitsFile, $limits, [System.Text.UTF8Encoding]::new($false))
+  & node $Lib verify-owned-fields $piGoalSettings continuationLimits "@$limitsFile" 2>&1 | Out-Null
+  Status "pi-goal continuation limits" $(if ($LASTEXITCODE -eq 0) { "PASS" } else { "FAIL" }) $(if ($LASTEXITCODE -eq 0) { "matches stack.json" } else { "automaticTurns or noProgressTurns missing or incorrect" })
+} finally { Remove-Item -LiteralPath $limitsFile -Force }
+
 $goalPatchScript = Join-Path $ScriptDir "lib\pui-goal-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $goalPatchScript verify 2>&1 | Out-Null; $goalPatchExit = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
-Status "pi-goal status patch" $(if ($goalPatchExit -eq 0) { "PASS" } else { "WARN" }) $(if ($goalPatchExit -eq 0) { "formatStatus null branch hidden" } else { "patch not applied (version drift)" })
+Status "pi-goal native behavior" $(if ($goalPatchExit -eq 0) { "PASS" } else { "FAIL" }) $(if ($goalPatchExit -eq 0) { "no legacy patch detected" } else { "legacy patch remains or package verification failed" })
 
 # default tool set
 if (Test-Path $piSettings) {
@@ -152,21 +161,13 @@ if (Test-Path $piWebAccess) {
   Status "web routing" $(if ($ddg -and $httpOnly) { "PASS" } else { "WARN" }) "duckduckgo=$ddg httpOnly=$httpOnly"
 } else { Status "web routing" "WARN" "web-search.json missing" }
 
-# MCP adapter + Playwright
-if (Test-Path $mcpShared) {
-  $mcp = Get-Content $mcpShared -Raw | ConvertFrom-Json
-  $expectedMcp = ConvertTo-Json -Compress -InputObject @($Stack.mcp.args)
-  $actualMcp = ConvertTo-Json -Compress -InputObject @($mcp.mcpServers.playwright.args)
-  $expectedDirectTools = ConvertTo-Json -Compress -InputObject @($Stack.mcp.directTools)
-  $actualDirectTools = ConvertTo-Json -Compress -InputObject @($mcp.mcpServers.playwright.directTools)
-  $proxyEnabled = -not ($mcp.settings -and $mcp.settings.disableProxyTool -eq $true)
-  Status "Playwright MCP" $(if ($mcp.mcpServers.playwright -and $expectedMcp -eq $actualMcp -and $expectedDirectTools -eq $actualDirectTools -and $proxyEnabled) { "PASS" } else { "FAIL" }) $(if ($proxyEnabled) { "exact version; 6 direct tools; proxy preserved" } else { "settings.disableProxyTool=true" })
-  $footerMatches = $mcp.settings.mcpFooterStatus -eq [string]$Stack.mcp.footerStatus
-  Status "MCP footer status" $(if ($footerMatches) { "PASS" } else { "FAIL" }) $(if ($footerMatches) { "matches stack.json" } else { "missing or does not match stack.json (expected $($Stack.mcp.footerStatus))" })
-} else {
-  Status "Playwright MCP" "WARN" "mcp.json missing"
-  Status "MCP footer status" "FAIL" "mcp.json missing (expected $($Stack.mcp.footerStatus))"
-}
+# Native Playwright MCP
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { $mcpOutput = (& node $Lib "verify-mcp" $mcpNative $mcpShared $piSettings 2>&1 | ForEach-Object { $_.ToString() }) -join " "; $mcpExit = $LASTEXITCODE }
+finally { $ErrorActionPreference = $prev }
+$mcpReason = ($mcpOutput -replace '^\s*MCP:\s*', '' -replace '\s+', ' ').Trim()
+if (-not $mcpReason) { $mcpReason = "missing or mismatched native configuration, or adapter conflict" }
+Status "Playwright MCP" $(if ($mcpExit -eq 0) { "PASS" } else { "FAIL" }) $(if ($mcpExit -eq 0) { "native; 6 direct tools; others deferred" } else { $mcpReason })
 
 # pi-background-tasks guidance, runtime isolation, idle activity, PTY guard, and native binding
 $backgroundPatch = Join-Path $ScriptDir "lib\pui-background-tasks-patch.js"

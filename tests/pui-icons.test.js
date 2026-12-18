@@ -205,3 +205,92 @@ test("apply rejects an incomplete Pi Web metadata build before copying icons", (
   assert.match(result.stderr, /required Pi Web metadata file/i);
   assert.equal(fs.existsSync(path.join(piWeb, "public", "icons", "icon-16.png")), false);
 });
+
+test("apply patches Pi Web 0.22 dynamic manifest route and 5083.js layout metadata", (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-icons-dynamic-"));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const assets = path.join(temp, "assets");
+  const piWeb = path.join(temp, "pi-web");
+
+  for (const name of allIconNames) write(assets, name, `pui-${name}`);
+  write(piWeb, ".next/server/app/favicon.ico.body", "upstream-favicon");
+  write(
+    piWeb,
+    ".next/server/app/favicon.ico.meta",
+    JSON.stringify({ status: 200, headers: { "content-type": "image/x-icon" } }),
+  );
+  write(piWeb, ".next/server/app/page.js", "export {};");
+  write(
+    piWeb,
+    ".next/server/app/index.html",
+    '<link rel="icon" href="/favicon.ico?hash" type="image/x-icon" sizes="512x512"/><link rel="icon" href="/icons/icon-192.png" sizes="192x192" type="image/png"/><link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" sizes="180x180" type="image/png"/>',
+  );
+  write(
+    piWeb,
+    ".next/server/app/index.rsc",
+    '[["$","link","9",{"rel":"icon","href":"/icons/icon-192.png","sizes":"192x192","type":"image/png"}]]',
+  );
+  const layout = write(
+    piWeb,
+    ".next/server/chunks/5083.js",
+    'const meta={applicationName:"Pi Web",icons:{icon:[{url:"/icons/icon-192.png",sizes:"192x192",type:"image/png"}],apple:[{url:"/icons/apple-touch-icon.png",sizes:"180x180",type:"image/png"}]}};',
+  );
+  const manifestRoute = write(
+    piWeb,
+    ".next/server/app/manifest.webmanifest/route.js",
+    'let d="force-dynamic";function e(){let a=process.env.PI_WEB_APP_NAME?.trim()||"Pi Web";return Response.json({id:"/",name:a,icons:[{src:"/icons/icon-192.png",sizes:"192x192",type:"image/png",purpose:"any"}]})}',
+  );
+
+  const first = spawnSync(process.execPath, [iconScript, "apply", assets, piWeb], { encoding: "utf8" });
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+
+  const layoutText = fs.readFileSync(layout, "utf8");
+  for (const size of browserSizes) assert.match(layoutText, new RegExp(`icon-${size}\\.png\\?v=2`));
+  for (const [name] of appleIcons) assert.match(layoutText, new RegExp(`${name.replace(".", "\\.")}\\?v=2`));
+  assert.equal(fs.existsSync(`${layout}.pui-original`), true);
+
+  const routeText = fs.readFileSync(manifestRoute, "utf8");
+  for (const size of pwaSizes) assert.match(routeText, new RegExp(`icon-${size}\\.png\\?v=2`));
+  for (const size of maskableSizes) assert.match(routeText, new RegExp(`maskable-${size}\\.png\\?v=2`));
+  assert.equal(fs.existsSync(`${manifestRoute}.pui-original`), true);
+
+  const { applyIcons } = require(iconScript);
+  assert.equal(applyIcons(assets, piWeb), 0);
+});
+
+test("apply fails closed when Pi Web 0.22 dynamic metadata or 5083.js layout is missing", (t) => {
+  function setupDynamicFixture(name, { includeLayout = true, routeSource } = {}) {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), `pui-icons-${name}-`));
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+    const assets = path.join(temp, "assets");
+    const piWeb = path.join(temp, "pi-web");
+    for (const icon of allIconNames) write(assets, icon, `pui-${icon}`);
+    write(piWeb, ".next/server/app/favicon.ico.body", "upstream-favicon");
+    write(piWeb, ".next/server/app/favicon.ico.meta", JSON.stringify({ status: 200, headers: { "content-type": "image/x-icon" } }));
+    write(piWeb, ".next/server/app/page.js", "export {};");
+    write(piWeb, ".next/server/app/index.html", "");
+    write(piWeb, ".next/server/app/index.rsc", "");
+    write(
+      piWeb,
+      ".next/server/app/manifest.webmanifest/route.js",
+      routeSource ?? 'let d="force-dynamic";function e(){let a=process.env.PI_WEB_APP_NAME?.trim()||"Pi Web";return Response.json({icons:[]})}',
+    );
+    if (includeLayout) {
+      write(piWeb, ".next/server/chunks/5083.js", 'const meta={icons:{icon:[],apple:[]}};');
+    }
+    return { assets, piWeb };
+  }
+
+  for (const [label, opts] of [
+    ["missing-layout", { includeLayout: false }],
+    ["missing-dynamic-marker", { routeSource: 'function e(){let a=process.env.PI_WEB_APP_NAME?.trim()||"Pi Web";return Response.json({icons:[]})}' }],
+    ["missing-app-name", { routeSource: 'let d="force-dynamic";function e(){return Response.json({icons:[]})}' }],
+    ["missing-icons-array", { routeSource: 'let d="force-dynamic";function e(){return process.env.PI_WEB_APP_NAME}' }],
+  ]) {
+    const { assets, piWeb } = setupDynamicFixture(label, opts);
+    const result = spawnSync(process.execPath, [iconScript, "apply", assets, piWeb], { encoding: "utf8" });
+    assert.notEqual(result.status, 0, label);
+    assert.match(result.stderr, /dynamic metadata/i, label);
+    assert.equal(fs.existsSync(path.join(piWeb, "public", "icons", "icon-16.png")), false, label);
+  }
+});
