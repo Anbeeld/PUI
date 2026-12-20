@@ -7,6 +7,8 @@ const os = require("node:os");
 const repoRoot = path.resolve(__dirname, "..");
 const {
   compareVersions,
+  effectiveStack,
+  managedComposition,
   loadRelease,
   resolveUpgradeRoute,
   validateRelease,
@@ -15,9 +17,9 @@ const {
 test("the repository release pins every managed direct component", () => {
   const release = loadRelease(repoRoot);
   assert.deepEqual(validateRelease(release), []);
-  assert.equal(release.version, "1.4.0");
-  assert.equal(release.stack.reasoningSummaryPatch.revision, 24, "Runtime ownership includes repository skills and Pi Web goal bubble projection");
-  assert.equal(release.stack.backgroundTasksPromptPatch.revision, 5, "PUI must publish background activity and guard PTY teardown");
+  assert.equal(release.version, "1.4.1");
+  assert.equal(release.stack.reasoningSummaryPatch.revision, 26, "Pi Web must include the session stop control");
+  assert.equal(release.stack.backgroundTasksPromptPatch.revision, 8, "Background tasks must support session-local cancellation");
   assert.equal(release.stack.sessionCommunicationPatch.revision, 4, "Pi Web must prepare MCP for goal prompts");
   assert.deepEqual(release.stack.skillLoaderExtension, {
     schemaVersion: 1,
@@ -82,6 +84,9 @@ test("release validation rejects rolling managed versions", () => {
   const mismatched = loadRelease(repoRoot);
   mismatched.stack.piPackages[0] = "npm:@gotgenes/pi-subagents@99.0.0";
   assert.match(validateRelease(mismatched).join("\n"), /piPackages.*upstream/i);
+  const stale = loadRelease(repoRoot);
+  stale.stack.backgroundTasksPromptPatch.revision = 7;
+  assert.match(validateRelease(stale).join("\n"), /backgroundTasksPromptPatch.revision must be at least 8/);
   const invalidPromptPatch = loadRelease(repoRoot);
   invalidPromptPatch.stack.backgroundTasksPromptPatch.bundle = "other.js";
   assert.match(validateRelease(invalidPromptPatch).join("\n"), /backgroundTasksPromptPatch.*bundle/i);
@@ -298,9 +303,50 @@ test("v1.3.6 validates the bounded startup catalog refresh configuration", () =>
   }
 });
 
+test("v1.4.0 sees its required pin, but effective packages and installed identity retire FFF", () => {
+  const release = loadRelease(repoRoot);
+  const { stack } = release;
+  assert.equal(stack.upstream.fuzzyFileFinder?.npm, "pi-fff");
+  assert.equal(stack.upstream.fuzzyFileFinder.version, "0.1.14");
+  assert.equal(stack.piPackages.filter(p => p === "npm:pi-fff@0.1.14").length, 1);
+  assert.equal(Object.hasOwn(release.managed, "fuzzyFileFinder"), false);
+  const cli = (...args) => require("node:child_process").execFileSync(process.execPath,
+    [path.join(repoRoot, "lib/pui-release.js"), "effective", repoRoot, ...args], { encoding: "utf8" });
+  const active = JSON.parse(cli());
+  assert.deepEqual(active, effectiveStack(stack));
+  assert.deepEqual(cli("piPackages").trim().split(/\r?\n/), active.piPackages);
+  assert.equal(active.piPackages.some(p => p.includes("pi-fff")), false);
+  assert.equal(active.retiredPiPackages.filter(p => p === "npm:pi-fff").length, 1);
+  assert.equal(Object.hasOwn(active.upstream, "fuzzyFileFinder"), false);
+  assert.deepEqual(managedComposition(active), release.managed);
+  for (const mutate of [
+    s => delete s.upstream.fuzzyFileFinder,
+    s => s.upstream.fuzzyFileFinder.version = "0.1.15",
+    s => s.piPackages.push("npm:pi-fff@0.1.14"),
+    s => s.retiredPiPackages.push("npm:pi-fff"),
+    s => s.retiredPiPackages.push("npm:pi-fff@0.1.14"),
+    s => s.retiredPiPackages.push("npm:pi-web-access"),
+    s => s.upstream.other = s.upstream.fuzzyFileFinder,
+  ]) {
+    const modified = structuredClone(release);
+    mutate(modified.stack);
+    assert.ok(validateRelease(modified).length);
+  }
+  const malformed = structuredClone(release);
+  malformed.version = "1.4.0";
+  assert.match(validateRelease(malformed).join("\n"), /pi-fff/);
+});
+
 test("1.4.0 certifies the complete Pi 1.x composition and goal policy", () => {
   const release = loadRelease(repoRoot);
+  release.stack.retiredPiPackages = release.stack.retiredPiPackages.filter(spec => spec !== "npm:pi-fff");
+  assert.match(validateRelease(release).join("\n"), /pi-fff/);
+  assert.equal(managedComposition(release.stack).fuzzyFileFinder, "pi-fff@0.1.14");
+  release.stack.reasoningSummaryPatch.revision = 25;
+  assert.match(validateRelease(release).join("\n"), /reasoningSummaryPatch.revision must be at least 26/);
+  release.stack.reasoningSummaryPatch.revision = 24;
   release.version = "1.4.0";
+  delete release.stack.goalReviewPatch;
   assert.deepEqual(validateRelease(release), []);
   assert.equal(release.stack.upstream.agentRuntime.version, "1.10.0");
   assert.equal(release.stack.upstream.gui.version, "0.22.2");
@@ -333,5 +379,30 @@ test("CI tests the minimum Node and supported LTS releases", () => {
       assert.ok(workflow.includes(loadRelease(repoRoot).stack.minimumNode));
       assert.match(workflow, /24\.24\.0/);
     }
+  }
+});
+
+test("web search patch is required and confined to the runtime bundle", () => {
+  const release = loadRelease(repoRoot);
+  assert.deepEqual(release.stack.webAccessPatch, {
+    schemaVersion: 1, revision: 1, packagePath: "node_modules/pi-web-access",
+    bundle: "dist/index.js", backupSuffix: ".pui-original", manifestSuffix: ".pui-manifest.json",
+  });
+  release.stack.webAccessPatch.bundle = "../index.js";
+  assert.match(validateRelease(release).join(), /webAccessPatch/);
+  delete release.stack.webAccessPatch;
+  assert.match(validateRelease(release).join(), /webAccessPatch/);
+});
+
+test("1.4.1 requires pinned review sources and ownership metadata", () => {
+  const release = loadRelease(repoRoot);
+  for (const change of [
+    s => delete s.goalReviewPatch,
+    s => s.goalReviewPatch.originals["index.ts"] = "not-a-hash",
+    s => s.goalReviewPatch.originals["../other.ts"] = "0".repeat(64),
+  ]) {
+    const changed = structuredClone(release);
+    change(changed.stack);
+    assert.match(validateRelease(changed).join(), /goalReviewPatch/);
   }
 });

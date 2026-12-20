@@ -108,6 +108,8 @@ Write-Host "=== PUI update (Windows) ===" -ForegroundColor Cyan
 
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
 
+$pkgs = @(& node (Join-Path $ScriptDir "lib\pui-release.js") effective $ScriptDir piPackages)
+if ($LASTEXITCODE -ne 0) { exit 1 }
 # 1. back up files PUI may modify
 $Stack = Get-Content (Join-Path $ScriptDir "stack.json") -Raw | ConvertFrom-Json
 function Expand-Path($p) { if ($p -match '^~') { return (Join-Path $env:USERPROFILE ($p -replace '^~[\\/]?','')) }; return $p }
@@ -116,7 +118,6 @@ $piAgentDir = Expand-Path $Stack.configPaths.piAgentDir
 $mcpNative = Expand-Path $Stack.configPaths.mcpNative
 $mcpShared = Expand-Path $Stack.configPaths.mcpShared
 $piSettings = Expand-Path $Stack.configPaths.piSettings
-$piFffFeatures = Expand-Path $Stack.configPaths.piFffFeatures
 $piGoalSettings = Expand-Path $Stack.configPaths.piGoal
 $puiSubagentsConfig = Expand-Path $Stack.configPaths.puiSubagents
 $puiReasoningSummaries = Expand-Path $Stack.configPaths.puiReasoningSummaries
@@ -292,6 +293,19 @@ if ($reasoningSnapshotExit -ne 0) {
   exit 1
 }
 
+$webAccessPatch = Join-Path $ScriptDir "lib\pui-web-access-patch.js"
+$webAccessSnapshot = Join-Path ([System.IO.Path]::GetTempPath()) ("pui-web-access-" + [guid]::NewGuid().ToString("N"))
+$webAccessPatchCommitted = $false
+New-Item -ItemType Directory -Path $webAccessSnapshot -Force | Out-Null
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { & node $webAccessPatch snapshot $webAccessSnapshot 2>&1 | Out-Null; $webAccessSnapshotExit = $LASTEXITCODE }
+finally { $ErrorActionPreference = $prev }
+if ($webAccessSnapshotExit -ne 0) {
+  foreach ($snapshot in @($webAccessSnapshot, $backgroundSnapshot, $subagentsSnapshot, $reasoningSnapshot, $skillLoaderSnapshot, $sessionTitleSnapshot, $sessionCommunicationSnapshot, $modelCatalogSnapshot, $modelPolicySnapshot, $sessionCommunicationPatchSnapshot)) { if ($snapshot) { Remove-Item $snapshot -Recurse -Force -ErrorAction SilentlyContinue } }
+  Write-Host "  could not snapshot pi-web-access compatibility artifacts; update aborted" -ForegroundColor Red
+  exit 1
+}
+
 $packageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pui-packages-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $packageDir | Out-Null
 $packageSnapshot = $packageDir
@@ -308,7 +322,7 @@ function Backup-PuiConfig($f) {
   Write-Host "  backed up: $bk"
   $script:backupFiles += $bk
 }
-foreach ($f in @($mcpNative, $mcpShared, $piSettings, $piFffFeatures, $piGoalSettings, $puiSubagentsConfig, $puiReasoningSummaries, $puiSessionTitles, $puiModelPolicy)) {
+foreach ($f in @($mcpNative, $mcpShared, $piSettings, $piGoalSettings, $puiSubagentsConfig, $puiReasoningSummaries, $puiSessionTitles, $puiModelPolicy)) {
   Backup-PuiConfig $f
 }
 & node $Lib "preflight-mcp" $mcpNative $mcpShared $piSettings | Out-Null
@@ -642,7 +656,7 @@ foreach ($spec in @($Stack.retiredPiPackages)) {
     if ($piExit -ne 0) { Write-Host "  failed to retire $spec" -ForegroundColor Red; exit 1 }
   }
 }
-foreach ($spec in @($Stack.piPackages)) {
+foreach ($spec in $pkgs) {
   Write-Host "  reconciling managed extension $spec..."
   $piInstall = Invoke-PiBounded -PiArgs @("install", $spec)
   if ($piInstall.exit -ne 0) {
@@ -700,27 +714,7 @@ try {
 if ($subagentConfigExit -ne 0) { Write-Host "  subagent model mapping reconciliation failed" -ForegroundColor Red; exit 1 }
 Write-Host "  subagent fuzzy model mappings reconciled: $puiSubagentsConfig"
 
-# Reconcile pi-fff feature state: suppress startup notices while keeping
-# PUI's fuzzy features active, and remove retired custom agent tools.
-$fffCfg = @{ enabledFeatures = @($Stack.fff.enabledFeatures) } | ConvertTo-Json -Depth 10 -Compress
-$fffCfgFile = [System.IO.Path]::GetTempFileName()
-[System.IO.File]::WriteAllText($fffCfgFile, $fffCfg, [System.Text.UTF8Encoding]::new($false))
-$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try { & node $Lib "merge-object" $piFffFeatures "@$fffCfgFile" 2>&1 | Out-Null; $fffExit = $LASTEXITCODE }
-finally { Remove-Item $fffCfgFile -Force -ErrorAction SilentlyContinue; $ErrorActionPreference = $prev }
-if ($fffExit -ne 0) { Write-Host "  pi-fff feature state reconciliation failed" -ForegroundColor Red; exit 1 }
-$fffRetired = ConvertTo-Json -InputObject @($Stack.fff.retiredFeatures) -Depth 10 -Compress
-$fffRetiredFile = [System.IO.Path]::GetTempFileName()
-try {
-  [System.IO.File]::WriteAllText($fffRetiredFile, $fffRetired, [System.Text.UTF8Encoding]::new($false))
-  $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-  try { & node $Lib "remove-array-items" $piFffFeatures "enabledFeatures" "@$fffRetiredFile" 2>&1 | Out-Null; $fffRetiredExit = $LASTEXITCODE }
-  finally { $ErrorActionPreference = $prev }
-} finally { Remove-Item $fffRetiredFile -Force -ErrorAction SilentlyContinue }
-if ($fffRetiredExit -ne 0) { Write-Host "  pi-fff retired feature removal failed" -ForegroundColor Red; exit 1 }
-Write-Host "  pi-fff feature state reconciled (startup notices disabled; custom agent tools disabled)"
-
-# Apply stack-owned continuation limits and retire any owned legacy pi-goal patch.
+# Apply stack-owned continuation limits and migrate verified legacy ownership to goal review.
 $goalCfg = $Stack.goal | ConvertTo-Json -Depth 10 -Compress
 $goalCfgFile = [System.IO.Path]::GetTempFileName()
 [System.IO.File]::WriteAllText($goalCfgFile, $goalCfg, [System.Text.UTF8Encoding]::new($false))
@@ -730,11 +724,11 @@ finally { Remove-Item $goalCfgFile -Force -ErrorAction SilentlyContinue; $ErrorA
 if ($goalExit -ne 0) { Write-Host "  pi-goal settings reconciliation failed" -ForegroundColor Red; exit 1 }
 $goalPatchScript = Join-Path $ScriptDir "lib\pui-goal-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try { & node $goalPatchScript remove | Out-Null; $goalPatchExit = $LASTEXITCODE }
+try { & node $goalPatchScript apply-review | Out-Null; $goalPatchExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($goalPatchExit -ne 0) { Write-Host "  pi-goal legacy cleanup failed" -ForegroundColor Red; exit 1 }
+if ($goalPatchExit -ne 0) { Write-Host "  pi-goal review installation failed" -ForegroundColor Red; exit 1 }
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try { & node $goalPatchScript verify | Out-Null; $goalVerifyExit = $LASTEXITCODE }
+try { & node $goalPatchScript verify-review | Out-Null; $goalVerifyExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
 if ($goalVerifyExit -ne 0) { Write-Host "  pi-goal verification failed" -ForegroundColor Red; exit 1 }
 Assert-NoInjectedFailure "goal-patch"
@@ -751,6 +745,12 @@ finally { $ErrorActionPreference = $prev }
 if ($backgroundPatchExit -ne 0) { Write-Host "  pi-background-tasks compatibility patch could not be applied (version or bundle drift); update aborted." -ForegroundColor Red; exit 1 }
 Assert-NoInjectedFailure "background-tasks-patch"
 Write-Host "  pi-background-tasks guidance, runtime isolation, idle activity, and PTY kill guard applied"
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { & node $webAccessPatch apply 2>&1 | Out-Null; $webAccessPatchExit = $LASTEXITCODE }
+finally { $ErrorActionPreference = $prev }
+if ($webAccessPatchExit -ne 0) { Write-Host "  pi-web-access compatibility patch could not be applied (version or bundle drift); update aborted." -ForegroundColor Red; exit 1 }
+Assert-NoInjectedFailure "web-access-patch"
+Write-Host "  pi-web-access provider search limits applied"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $subagentsPatch apply 2>&1 | Out-Null; $subagentsPatchExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
@@ -873,6 +873,23 @@ if ($backgroundGuardExit -eq 75 -or $backgroundGuardExit -eq 76) {
   for ($guardWait = 0; $guardWait -lt 50 -and -not (Test-Path $backgroundGuardReady); $guardWait += 1) { Start-Sleep -Milliseconds 100 }
   if (-not (Test-Path $backgroundGuardReady)) { throw "Background prompt rollback guard did not become ready" }
   $backgroundPatchCommitted = $true
+}
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { & node $webAccessPatch spawn-guard $webAccessSnapshot $puiVersion 2>&1 | Out-Null; $webAccessGuardExit = $LASTEXITCODE }
+finally { $ErrorActionPreference = $prev }
+if ($webAccessGuardExit -eq 75 -or $webAccessGuardExit -eq 76) {
+  # A direct staged apply has no outer validation; a checkpoint route already
+  # has one transaction-level guard retaining the original snapshot.
+  $webAccessPatchCommitted = $true
+  Remove-Item $webAccessSnapshot -Recurse -Force
+  $webAccessSnapshot = $null
+} elseif ($webAccessGuardExit -ne 0) {
+  throw "Could not start the outer-transaction web search rollback guard"
+} else {
+  $webAccessGuardReady = Join-Path $webAccessSnapshot "guard-ready"
+  for ($guardWait = 0; $guardWait -lt 50 -and -not (Test-Path $webAccessGuardReady); $guardWait += 1) { Start-Sleep -Milliseconds 100 }
+  if (-not (Test-Path $webAccessGuardReady)) { throw "Web search rollback guard did not become ready" }
+  $webAccessPatchCommitted = $true
 }
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $subagentsPatch spawn-guard $subagentsSnapshot $puiVersion 2>&1 | Out-Null; $subagentsGuardExit = $LASTEXITCODE }
@@ -1002,7 +1019,7 @@ Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
 } finally {
   if ($stagedRun -and -not $packagesMutated) {
     # No package mutation yet. Replaying snapshots could interrupt live sessions.
-    foreach ($snapshot in @($packageSnapshot, $backgroundSnapshot, $subagentsSnapshot, $reasoningSnapshot, $skillLoaderSnapshot, $sessionTitleSnapshot, $sessionCommunicationSnapshot, $modelCatalogSnapshot, $modelPolicySnapshot, $sessionCommunicationPatchSnapshot)) {
+    foreach ($snapshot in @($packageSnapshot, $webAccessSnapshot, $backgroundSnapshot, $subagentsSnapshot, $reasoningSnapshot, $skillLoaderSnapshot, $sessionTitleSnapshot, $sessionCommunicationSnapshot, $modelCatalogSnapshot, $modelPolicySnapshot, $sessionCommunicationPatchSnapshot)) {
       if ($snapshot) { Remove-Item -LiteralPath $snapshot -Recurse -Force -ErrorAction SilentlyContinue }
     }
     if ($deferredIdle) { exit 75 }
@@ -1101,6 +1118,15 @@ Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
     if ($backgroundRestoreExit -eq 0) { $backgroundSnapshotResolved = $true }
     else { Write-Host "  FAILED to restore pi-background-tasks compatibility artifacts; recovery snapshot retained at $backgroundSnapshot" -ForegroundColor Red }
     if ($backgroundSnapshotResolved) { Remove-Item $backgroundSnapshot -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+  if ($webAccessSnapshot -and -not $webAccessPatchCommitted) {
+    $webAccessSnapshotResolved = $false
+    $previousPreference = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try { & node $webAccessPatch restore-snapshot $webAccessSnapshot 2>&1 | Out-Null; $webAccessRestoreExit = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($webAccessRestoreExit -eq 0) { $webAccessSnapshotResolved = $true }
+    else { Write-Host "  FAILED to restore pi-web-access compatibility artifacts; recovery snapshot retained at $webAccessSnapshot" -ForegroundColor Red }
+    if ($webAccessSnapshotResolved) { Remove-Item $webAccessSnapshot -Recurse -Force -ErrorAction SilentlyContinue }
   }
   }
   Wait-IfInteractive

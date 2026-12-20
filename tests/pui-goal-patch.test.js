@@ -246,3 +246,93 @@ test("package rollback after goal cleanup restores obsolete owned backups and le
   assert.equal(fs.readFileSync(unrelated, "utf8"), "user edit");
   for (const file of [path.join(dist, "index.ts"), path.join(dist, "chunks", "chunk-runtime.ts")]) assert.equal(fs.existsSync(file + ".pui-original"), false);
 });
+
+function reviewFixture(t, legacy = 0) {
+  const fixture = goalFixture(t, legacy);
+  const { tmp, files, native } = fixture;
+  const root = path.dirname(tmp);
+  const lib = path.join(root, "lib");
+  fs.mkdirSync(lib);
+  for (const file of ["pui-release.js", "pui-goal-patch.js"]) {
+    fs.copyFileSync(path.join(__dirname, "../lib", file), path.join(lib, file));
+  }
+  const originals = Object.fromEntries(files.map((file, i) =>
+    [path.relative(tmp, file).split(path.sep).join("/"), sha(native[i])]));
+  fs.writeFileSync(path.join(root, "stack.json"), JSON.stringify({
+    upstream: require("../stack.json").upstream, goalReviewPatch: { revision: 1, originals },
+  }));
+  fs.writeFileSync(path.join(lib, "pui-goal-review-transform.js"),
+    'exports.transform = sources => Object.fromEntries(Object.entries(sources).map(([key, text]) => [key, "review " + text]));');
+  const helper = path.join(lib, "pui-goal-patch.js");
+  return { ...fixture, ...require(helper), helper };
+}
+
+test("review patch migrates legacy ownership once and restores native bytes", t => {
+  const { tmp, files, native, applyReview, verifyReview, remove, helper } = reviewFixture(t, 3);
+  assert.equal(verifyReview(tmp).ok, false);
+  assert.equal(applyReview(tmp).action, "applied");
+  const after = bytes(tmp);
+  assert.equal(applyReview(tmp).action, "unchanged");
+  assert.deepEqual(bytes(tmp), after);
+  assert.equal(verifyReview(tmp).ok, true);
+  const settings = path.join(tmp, "pi-goal.json");
+  const status = () => spawnSync(process.execPath, [helper, "review-policy", settings], { encoding: "utf8" });
+  fs.writeFileSync(settings, '{"completionReview":{"enabled":false}}');
+  assert.equal(status().stdout.trim(), "opted out");
+  fs.writeFileSync(settings, '{"completionReview":{"enabled":"false"}}');
+  assert.equal(status().status, 1);
+  assert.equal(remove(tmp).action, "restored");
+  assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), native);
+});
+
+test("review patch refuses edited originals, outputs, backups and metadata", t => {
+  const { tmp, files, manifest, applyReview, verifyReview, remove } = reviewFixture(t);
+  const original = bytes(tmp);
+  fs.appendFileSync(files[1], "user edit");
+  assert.equal(applyReview(tmp).ok, false);
+  assert.match(fs.readFileSync(files[1], "utf8"), /user edit$/);
+  fs.writeFileSync(files[1], original["index.ts"]);
+  assert.equal(applyReview(tmp).ok, true);
+  for (const file of [files[1], files[0] + ".pui-original", manifest]) {
+    const saved = fs.readFileSync(file);
+    fs.appendFileSync(file, "user edit");
+    const before = bytes(tmp);
+    for (const operation of [applyReview, verifyReview, remove]) assert.equal(operation(tmp).ok, false);
+    assert.deepEqual(bytes(tmp), before);
+    fs.writeFileSync(file, saved);
+  }
+  assert.equal(remove(tmp).ok, true);
+  assert.deepEqual(bytes(tmp), original);
+});
+
+test("review patch rolls back partial source writes and legacy cleanup", t => {
+  for (const count of [0, 3]) {
+    const { tmp, files, applyReview } = reviewFixture(t, count);
+    const before = bytes(tmp);
+    const write = fs.writeFileSync;
+    let injected = false;
+    const mock = t.mock.method(fs, "writeFileSync", (file, ...args) => {
+      if (file === files[1] && !injected) {
+        injected = true;
+        throw new Error("injected write failure");
+      }
+      return write(file, ...args);
+    });
+    assert.throws(() => applyReview(tmp), /injected write failure/);
+    mock.mock.restore();
+    assert.deepEqual(bytes(tmp), before);
+  }
+});
+
+test("transaction rollback restores native sources or an installed review including every sidecar", t => {
+  for (const installed of [false, true]) {
+    const { run, dist } = packageFixture(t);
+    const { applyReview, remove } = reviewFixture(t);
+    if (installed) assert.equal(applyReview(dist).ok, true);
+    const before = bytes(dist);
+    run("snapshot-packages");
+    assert.equal((installed ? remove : applyReview)(dist).ok, true);
+    run("restore-packages");
+    assert.deepEqual(bytes(dist), before);
+  }
+});

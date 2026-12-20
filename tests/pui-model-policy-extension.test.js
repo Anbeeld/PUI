@@ -211,13 +211,13 @@ test("resumed loadout supersedes earlier removals and nested deferred calls are 
   assert.equal(await pi.emit("tool_call", nested, unrestricted), undefined);
 });
 
-test("model switches filter the pi-fff read fallback from replay even without registered guidelines", async (t) => {
+test("model switches filter historical read guidance from replay even without registered guidelines", async (t) => {
   const { registerPuiModelPolicy } = await loadCore();
   const { registerPuiSkillLoader } = await import(new URL("../pui-skill-loader/core.ts", coreUrl));
   const pi = fakePi(["read", "load_skill"]);
   pi.registerTool = () => {};
   pi.getAllTools = () => [
-    { name: "read", description: "Accepts approximate file paths and resolves them with fff before reading." },
+    { name: "read" },
     { name: "load_skill" },
   ];
   registerPuiSkillLoader(pi, {
@@ -226,16 +226,16 @@ test("model switches filter the pi-fff read fallback from replay even without re
   registerPuiModelPolicy(pi, { configPath: configFile(t, validConfig({ deny: ["read"] })) });
   t.after(() => { delete globalThis[Symbol.for("pui.model-policy.v1")]; });
 
-  const options = { sections: {}, toolSnippets: {}, toolGuidelines: {} };
+  const options = { sections: {}, toolSnippets: { read: "Read file contents" } };
   await pi.emit("before_agent_start", { systemPromptOptions: options }, unrestricted);
-  const [rule] = options.toolGuidelines.read;
-  assert.equal(rule, "Use read to examine files instead of cat or sed.");
+  const rule = "Use read to examine files instead of cat or sed.";
   const rules = `<rules>\n- ${rule}\n- Preserve me\n</rules>`;
-  const messages = [{ role: "system", sections: { rules }, toolsAdded: [{ name: "read" }] }];
+  const messages = [{ role: "system", sections: { rules, tools: `<tools>\n- read: ${options.toolSnippets.read}\n- load_skill: Keep\n</tools>` }, toolsAdded: [{ name: "read" }] }];
   await pi.emit("model_select", { model: restricted.model }, restricted);
   assert.deepEqual(pi.active(), ["load_skill"]);
   const out = await pi.emit("context_with_system", { messages }, restricted);
   assert.equal(out.messages[0].sections.rules, "<rules>\n- Preserve me\n</rules>");
+  assert.equal(out.messages[0].sections.tools, "<tools>\n- load_skill: Keep\n</tools>");
   assert.equal(messages[0].sections.rules, rules);
   await pi.emit("model_select", { model: unrestricted.model }, unrestricted);
   assert.equal(await pi.emit("context_with_system", { messages }, unrestricted), undefined);

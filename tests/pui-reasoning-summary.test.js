@@ -826,7 +826,8 @@ function packageFixture(t) {
 
   const webSource = `function be(a,b={}){return"thinking"===a.type&&!a.deferred&&!b.isStreaming&&""===a.thinking.trim()}function bf(a,b={}){return(a.content??[]).filter(a=>!be(a,b))}function bg(a,b={}){return b.isStreaming||"error"!==a.stopReason?null:a.errorMessage?.trim()||"Unknown provider error"}function bh(a,b={}){let c=bf(a,b),d=c.findLastIndex(a=>"text"!==a.type&&"image"!==a.type);return -1===d?{answerBlocks:c,processBlocks:[]}:{answerBlocks:c.slice(d+1),processBlocks:c.slice(0,d+1)}}function bi(a){return a.filter(a=>"toolCall"===a.type).length};function reduce(event){switch(event.type){case"thinking_delta":return rV(a,c.contentIndex,a=>a?.type==="thinking"?{...a,thinking:a.thinking+c.delta}:null);case"thinking_end":return rV(a,c.contentIndex,a=>({...a?.type==="thinking"?a:{},type:"thinking",thinking:c.content}));default:return null}};function AssistantMessageView({message:m,isStreaming:s}){let q=m.content.map((block,originalIndex)=>({block,originalIndex})).filter(({block:b})=>!be(b,{isStreaming:s})),v=(0,R.useMemo)(()=>q.map(({block:b})=>b),[q]);return view({block:b,toolResults:t})};function preview(m){if("assistant"!==m.role)return"";let{answerBlocks:a}=group(m);return a.filter(b=>"text"===b.type)};${CUSTOM_MESSAGE_WEB_SOURCE};${LIVE_CUSTOM_WEB_SOURCE};${TOOLBAR_WEB_SOURCE};${GOAL_RENDER_SOURCE}`;
   write(piWeb, ".next/server/app/page.js", webSource);
-  write(piWeb, ".next/static/chunks/app/page-hash.js", webSource);
+  write(piWeb, ".next/static/chunks/app/page-hash.js", webSource + ";" + PICKER_SOURCE + ";" + WIDGET_SOURCE);
+  write(piWeb, ".next/server/app/api/agent/[id]/route.js", AGENT_ROUTE);
   const clientReference = 'self.__RSC_MANIFEST={entryJSFiles:{"app/page":["static/chunks/app/page-hash.js?pui=a1b2c3d4e5f6"]}};';
   const clientHtml = '<script src="/_next/static/chunks/app/page-hash.js?pui=a1b2c3d4e5f6"></script>';
   write(piWeb, ".next/server/app/index.html", clientHtml);
@@ -880,9 +881,10 @@ test("apply is exact-version, atomic, idempotent, and ownership-manifested", (t)
   assert.equal(fs.existsSync(path.join(fixture.piWeb, manifestFile)), true);
   const webManifest = JSON.parse(fs.readFileSync(path.join(fixture.piWeb, manifestFile), "utf8"));
   const standaloneManifest = JSON.parse(fs.readFileSync(path.join(fixture.standalone, manifestFile), "utf8"));
-  assert.equal(Object.keys(webManifest.files).length, 15, "Pi Web owns display seams, client references and SDK skill discovery and trust");
+  assert.equal(Object.keys(webManifest.files).length, 16, "Pi Web owns the agent route, display seams, client references and SDK skill discovery and trust");
   assert.equal(Object.values(webManifest.files).some((record) => record.key === "web-client-reference-html"), false, "the update integration exclusively owns index.html");
   const patchedClient = fs.readFileSync(path.join(fixture.piWeb, ".next/static/chunks/app/page-hash.js"));
+  assert.match(patchedClient.toString(), /Refresh models/);
   const clientVersion = require("node:crypto").createHash("sha256").update(patchedClient).digest("hex").slice(0, 12);
   assert.match(fs.readFileSync(path.join(fixture.piWeb, ".next/server/app/index.rsc"), "utf8"), new RegExp(`page-hash\\.js\\?pui=${clientVersion}`));
   assert.match(fs.readFileSync(path.join(fixture.piWeb, ".next/server/app/index.html"), "utf8"), /page-hash\.js\?pui=a1b2c3d4e5f6/, "reasoning patch must not mutate integration-owned index.html");
@@ -1048,7 +1050,7 @@ test("cross-runtime apply rolls Pi Web back when standalone validation fails", (
   assert.equal(fs.existsSync(`${webTarget}.pui-reasoning-original`), false);
 });
 
-for (const revision of [22, 23]) test("migrates verified revision " + revision + " from pristine backups", (t) => {
+for (const revision of [22, 23, 24, 25]) test("migrates verified revision " + revision + " from pristine backups", (t) => {
   const { apply, verify, remove, manifestFile } = patchModule();
   const fixture = packageFixture(t);
   const originals = skillTargets(fixture).map(file => fs.readFileSync(file));
@@ -1064,11 +1066,14 @@ for (const revision of [22, 23]) test("migrates verified revision " + revision +
   for (const target of skillTargets(fixture)) assert.equal(fs.readFileSync(target, "utf8").includes("puiRepositorySkillRoots"), revision >= 23, target);
   const migrated = apply({ repoRoot, piWebRoot: fixture.piWeb, piAgentRoot: fixture.standalone });
   assert.equal(migrated.ok, true);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.piWeb, manifestFile), "utf8")).revision, 24);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.piWeb, manifestFile), "utf8")).revision, 26);
+  const agentRoute = path.join(fixture.piWeb, ".next/server/app/api/agent/[id]/route.js");
+  assert.match(fs.readFileSync(agentRoute, "utf8"), /pui_stop_background_tasks/);
   assert.equal(verify({ repoRoot, piWebRoot: fixture.piWeb, piAgentRoot: fixture.standalone }).ok, true);
   for (const target of skillTargets(fixture)) assert.match(fs.readFileSync(target, "utf8"), /puiRepositorySkillRoots/, target);
   assert.equal(remove(fixture.piWeb, fixture.standalone, repoRoot).action, "removed");
   assert.deepEqual(skillTargets(fixture).map(file => fs.readFileSync(file)), originals);
+  assert.equal(fs.readFileSync(agentRoute, "utf8"), AGENT_ROUTE);
 });
 
 test("legacy migration preserves malformed and mixed owned states", (t) => {
@@ -1268,4 +1273,134 @@ test("apply syntax-checks login/page_client-reference-manifest.js before committ
   assert.equal(result.ok, false);
   assert.equal(fs.existsSync(path.join(fixture.piWeb, manifestFile)), false);
   assert.equal(fs.readFileSync(loginManifest, "utf8"), `${original}\n(`);
+});
+
+const PICKER_SOURCE = `
+function picker(e) {
+  let {onShowAll:W}=e,{t:z}=translations,Z=!!W||y.length>8;
+  return [Z&&(0,r.jsx)("div",{style:{flexShrink:0,padding:"6px 8px",borderBottom:"1px solid var(--border)"},children:(0,r.jsx)("input",{value:K,placeholder:z("chat.filterModels"),style:{fontSize:11}})}),(0,r.jsxs)("div",{style:{minHeight:0,overflowY:"auto"}})];
+}
+function toolbar({onLoadAllModels:R,onModelChange:T}) { return {onShowAll:R} }
+function page({loadAllModels:tX,loadContext:tZ}) { return {onLoadAllModels:eB?tX:void 0} }
+function session({loadModels:ns,loadAllModels:na}) { return {loadAllModels:na,setActiveLeafId:H} }
+function models() {
+  let [R,T]=(0,l.useState)(null),$=(0,l.useRef)(null),[L,N]=(0,l.useState)({});
+  return {loadModels:ek,loadAllModels:ej};
+}`;
+
+test("patched chat callback keeps rendered rows until both requests succeed", async () => {
+  const updates = [];
+  const context = {
+    r: "/project", s: 0, eB: true, H: null, ek: null, ej: null, ea: {},
+    AbortController, l: { useState: () => [null, value => updates.push(value)], useRef: () => ({}), useEffect() {} },
+    b() {}, N() {}, P() {}, M() {}, k() {}, S() {}, E() {}, y: rows => updates.push(rows),
+  };
+  let finish;
+  const scoped = { isScoped: true, modelList: [{ id: "local" }], models: {} };
+  context.fetch = async url => {
+    if (url.endsWith("refresh")) return Response.json({ completed: true });
+    if (url.includes("scope=all")) return new Promise(resolve => { finish = resolve; });
+    return Response.json(scoped);
+  };
+  const refresh = vm.runInNewContext(patchModule().patchModelPicker(PICKER_SOURCE) +
+    ";toolbar(page(session(models()))).onRefreshModels", context);
+  const pending = refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(updates, []);
+  finish(Response.json({ models: {}, modelList: [{ id: "remote" }] }));
+  await pending;
+  assert.deepEqual(JSON.parse(JSON.stringify(updates)), [{}, [{ id: "remote" }], scoped.modelList]);
+  const failed = refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  finish(new Response(null, { status: 500 }));
+  await assert.rejects(failed, /Model request failed/);
+  assert.equal(updates.length, 3);
+});
+
+test("chat picker refresh rejects missing and duplicate seams", () => {
+  const { patchModelPicker } = patchModule();
+  assert.throws(() => patchModelPicker(PICKER_SOURCE.replace("onShowAll:R", "")), /model picker seam/i);
+  assert.throws(() => patchModelPicker(PICKER_SOURCE + PICKER_SOURCE), /model picker seam/i);
+});
+
+test("manual refresh stages both lists after a successful provider refresh", async () => {
+  const { fetchPickerModels } = patchModule();
+  const calls = [];
+  const scoped = { models: {}, modelList: [], isScoped: true };
+  const all = { models: {}, modelList: [{ id: "new" }] };
+  const request = async (url, options) => {
+    calls.push([url, options.method]);
+    return Response.json(url.endsWith("refresh") ? { completed: true, changed: false } : url.includes("scope=all") ? all : scoped);
+  };
+  assert.deepEqual(await fetchPickerModels("a & b", undefined, request), { scoped, all });
+  assert.deepEqual(calls, [["/api/models/refresh", "POST"], ["/api/models?cwd=a%20%26%20b", "GET"], ["/api/models?scope=all&cwd=a%20%26%20b", "GET"]]);
+  for (const result of [{ reason: "offline" }, { completed: false, changed: true }]) {
+    await assert.rejects(fetchPickerModels("", undefined, async () => Response.json(result)));
+  }
+  await assert.rejects(fetchPickerModels("", undefined, async url => Response.json(url.endsWith("refresh") ? { completed: true } : { ...scoped, modelError: "invalid" })));
+});
+
+const AGENT_ROUTE = 'async function post(d,b){let i=(0,g.hH)(d);if("set_tools"===b.type)return "tools";return "normal"}';
+const WIDGET_SOURCE = String.raw`
+function display(e,t,x){
+  switch(e.method){case"setWidget":x(t=>(function(e,t,n){let r;let i={key:t,lines:n,placement:r},l=e.findIndex(e=>e.key===t);return [i]})(t,e.widgetKey,e.widgetLines,e.widgetPlacement));break;}
+  e?.extensionWidgets!==void 0&&x(e.extensionWidgets??[])
+}
+function shelf(tj,ta,tn){return (0,i.jsx)(l4,{statuses:tt,widgets:tn,footer:tr,onCommand:tC,commandsDisabled:nn})}
+function l4(e){let n=e.widgets,u;return (0,i.jsx)(l0,{widgets:n,children:u})}
+function l0(e){let m=e.widgets[0];return (0,i.jsx)("pre",{className:"extension-widget-content",children:(0,i.jsx)(lQ,{text:m.lines.join("\n")})})}
+`;
+
+test("stop background tasks only dispatches to the live route session", async () => {
+  const { patchStopRoute } = patchModule();
+  let live, calls = 0;
+  const context = { g: { hH: () => live }, e: { NextResponse: { json: (value, init) => init?.status ?? value.data } } };
+  const active = Object.assign(() => true, { stopAll: async () => ++calls });
+  context[Symbol.for("pui.background-tasks.activity.v1")] = new Map([["a", active]]);
+  const post = vm.runInNewContext(patchStopRoute(AGENT_ROUTE) + ";post", context);
+  const stop = () => post("a", { type: "pui_stop_background_tasks", sessionId: "b" });
+  assert.equal(await stop(), 409);
+  live = { sessionId: "b", isAlive: () => true };
+  assert.equal(await stop(), 409);
+  live.sessionId = "a";
+  assert.equal(await stop(), 1);
+  assert.equal(await post("a", { type: "abort" }), "normal");
+  assert.equal(await post("a", { type: "set_tools" }), "tools");
+  assert.equal(calls, 1);
+  assert.throws(() => patchStopRoute(AGENT_ROUTE.repeat(2)), /stop/i);
+});
+
+test("stop button follows the running widget owner and suppresses stale or repeated clicks", async () => {
+  const { patchStopWidget } = patchModule();
+  const calls = [], notices = [], ref = { current: "a" };
+  const jsx = (tag, props) => typeof tag === "function" ? tag(props) : { tag, ...props };
+  const env = {
+    i: { jsx, jsxs: jsx }, lQ: ({ text }) => text, tt: [], tr: null, tC: null, nn: false,
+    l: { useRef: current => ({ current }), useState: value => [value, () => {}] },
+    oa: { $J: async (id, body) => { calls.push([id, body.type]); return { requested: 3, stopped: 1, failed: 1, stillRunning: 1 }; } },
+  };
+  const { display, shelf } = vm.runInNewContext(patchStopWidget(WIDGET_SOURCE) + ";({display,shelf})", env);
+  const running = "3 background tasks · \x1b[33m3 running\x1b[0m";
+  const render = (line, key = "bg-tasks-widget", snapshot = false) => {
+    let widgets;
+    display(snapshot ? { extensionWidgets: [{ key, lines: [line, "row"] }] }
+      : { method: "setWidget", widgetKey: key, widgetLines: [line, "row"] }, ref,
+      update => { widgets = typeof update === "function" ? update([]) : update; });
+    return shelf(ref, notice => notices.push(notice), widgets).children;
+  };
+  assert.equal(render("2 background tasks · 2 finished"), "2 background tasks · 2 finished\nrow");
+  assert.equal(render(running, "other"), running + "\nrow");
+  const [head, button, tail] = render(running);
+  assert.equal(head, running);
+  assert.equal(tail, "\nrow");
+  assert.equal(button.tag, "button");
+  assert.match(JSON.stringify(button.children), /Stop all background tasks/);
+  ref.current = "b";
+  await button.onClick();
+  assert.deepEqual(calls, []);
+  const current = render(running, "bg-tasks-widget", true)[1];
+  await Promise.all([current.onClick(), current.onClick()]);
+  assert.deepEqual(calls, [["b", "pui_stop_background_tasks"]]);
+  assert.match(notices[0].message, /1 failed.*1 still running/);
+  assert.throws(() => patchStopWidget(WIDGET_SOURCE.repeat(2)), /stop/i);
 });

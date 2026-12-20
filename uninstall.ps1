@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
   PUI uninstaller for native Windows. Removes only PUI-added integration by default.
@@ -43,6 +43,8 @@ if (Test-Path -LiteralPath $mcpNative) {
 
 # Full removal invokes pi remove, which rewrites the agent settings.
 if ($Full) {
+  $pkgs = @(& node (Join-Path $ScriptDir "lib\pui-release.js") effective $ScriptDir piPackages)
+  if ($LASTEXITCODE -ne 0) { exit 1 }
   $settingsFile = Expand-Path $Stack.configPaths.piSettings
   & node $Lib "assert-safe-mcp-backup" $settingsFile | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Unsafe Pi settings" }
@@ -167,13 +169,20 @@ try {
 } catch { Write-Host "  icon/branding restore skipped: $_" -ForegroundColor Yellow }
 
 & node (Join-Path $ScriptDir "lib\pui-goal-patch.js") remove | Out-Null
-if ($LASTEXITCODE -eq 2) { Write-Host "  pi-goal legacy cleanup could not verify ownership, preserving files." -ForegroundColor Yellow } elseif ($LASTEXITCODE -ne 0) { throw "pi-goal restoration failed" }
+if ($LASTEXITCODE -eq 2) { Write-Host "  pi-goal patch could not verify ownership, preserving files." -ForegroundColor Yellow } elseif ($LASTEXITCODE -ne 0) { throw "pi-goal restoration failed" }
 $backgroundPatch = Join-Path $ScriptDir "lib\pui-background-tasks-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $backgroundPatch remove 2>&1 | Out-Null; $backgroundRemoveExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
 if ($backgroundRemoveExit -eq 0) { Write-Host "  removed the PUI-owned pi-background-tasks compatibility patch when present" }
 else { Write-Host "  pi-background-tasks compatibility patch differs from its PUI-owned shape; preserving." -ForegroundColor Yellow }
+$webAccessPatch = Join-Path $ScriptDir "lib\pui-web-access-patch.js"
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { & node $webAccessPatch remove 2>&1 | Out-Null; $webAccessRemoveExit = $LASTEXITCODE }
+finally { $ErrorActionPreference = $prev }
+if ($webAccessRemoveExit -eq 0) { Write-Host "  removed the PUI-owned pi-web-access compatibility patch when present" }
+elseif ($webAccessRemoveExit -eq 2) { Write-Host "  pi-web-access compatibility patch differs from its PUI-owned shape; preserving." -ForegroundColor Yellow }
+else { throw "pi-web-access restoration failed" }
 $subagentsPatch = Join-Path $ScriptDir "lib\pui-subagents-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $subagentsPatch remove 2>&1 | Out-Null; $subagentsRemoveExit = $LASTEXITCODE }
@@ -200,7 +209,7 @@ Write-Host "  Preserved: PUI model-policy configuration (user policy is never re
 # 4. optionally remove PUI-selected Pi packages
 if ($Full) {
   Write-Host "  -Full: removing PUI-selected Pi packages..."
-  $managedPackages = @($Stack.piPackages) + @($Stack.retiredPiPackages) | Select-Object -Unique
+  $managedPackages = $pkgs + @($Stack.retiredPiPackages) | Select-Object -Unique
   $configured = if (Test-Path -LiteralPath $settingsFile) { (Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json).packages } else { @() }
   foreach ($spec in $managedPackages) {
     $removeSpec = $spec -replace '@\d+\.\d+\.\d+$',''

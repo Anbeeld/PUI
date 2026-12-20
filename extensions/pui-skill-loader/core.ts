@@ -48,31 +48,23 @@ interface ExtensionApi {
   on(name: string, handler: (event: any, context: any) => unknown): void;
   registerTool(tool: any): void;
   getActiveTools(): string[];
-  getAllTools(): { name: string; description: string }[];
 }
 
-// pi-fff 0.1.14 replaces Pi's tool definitions. Restore the stock prompt
-// contributions without replacing the tools or other extensions' guidance.
-const FFF_GREP_RULES = new Set([
-  "Prefer simple literal patterns over complex regex when possible.",
-  "Use path/glob/constraints to narrow scope before trying another grep.",
-  "Use outputMode=files_with_matches when content output is too noisy.",
-  "After one or two good greps, read the best matching file.",
-]);
+// Replace only Pi's stock snippets. Pi selects visible tools and model policy
+// filters their replayed lines, so no separate global rules are needed.
+function guideFileTools(snippets: Record<string, string>): void {
+  if (snippets.read === "Read file contents")
+    snippets.read = "Read relevant lines (offset, limit)";
+  if (snippets.grep === "Search file contents for patterns (respects .gitignore)")
+    snippets.grep = "Prefer for scoped content search (respects .gitignore)";
+  if (snippets.find === "Find files by glob pattern (respects .gitignore)")
+    snippets.find = "Prefer for globs in directories (respects .gitignore)";
+  if (snippets.bash === "Execute bash commands (ls, grep, find, etc.)")
+    snippets.bash = "Run commands. Prefer rg for recursive shell searches if available";
+}
 
-function restoreFileToolGuidance(pi: ExtensionApi, options: {
-  toolSnippets: Record<string, string>;
-  toolGuidelines: Record<string, string[]>;
-}): void {
-  const { toolSnippets, toolGuidelines } = options;
-  if (!toolSnippets.read && pi.getAllTools().some(tool =>
-    tool.name === "read" && tool.description.endsWith("Accepts approximate file paths and resolves them with fff before reading."))) {
-    toolSnippets.read = "Read file contents";
-    toolGuidelines.read ??= ["Use read to examine files instead of cat or sed."];
-  }
-  if (toolSnippets.grep === "Search file contents (FFF-backed) with optional path/glob scope." && toolGuidelines.grep) {
-    toolGuidelines.grep = toolGuidelines.grep.filter(rule => !FFF_GREP_RULES.has(rule));
-  }
+export function defaultPythonIO(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): void {
+  if (platform === "win32" && env.PYTHONUTF8 === undefined) env.PYTHONIOENCODING ??= "utf-8";
 }
 
 function escapeXml(value: string): string {
@@ -228,7 +220,7 @@ export function registerPuiSkillLoader(pi: ExtensionApi, Type: TypeApi): void {
     // Pi carries section overrides forward across turns even when active tools change.
     // Leave structured prompts intact and project the catalog at request time instead.
     if (options?.sections && options.forceSystemPrompt === undefined) {
-      if (options.toolSnippets && options.toolGuidelines) restoreFileToolGuidance(pi, options);
+      if (!options.customPrompt && options.toolSnippets) guideFileTools(options.toolSnippets);
       return;
     }
     if (!pi.getActiveTools().includes("load_skill") || discovered.length === 0) {

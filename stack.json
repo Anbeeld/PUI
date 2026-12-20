@@ -65,7 +65,7 @@
   },
   "reasoningSummaryPatch": {
     "schemaVersion": 1,
-    "revision": 24,
+    "revision": 26,
     "piWebPackage": "@agegr/pi-web",
     "piWebVersion": "0.22.2",
     "codingAgentPackage": "@earendil-works/pi-coding-agent",
@@ -193,9 +193,25 @@
       "gpt-*-terra": "gpt-*-luna"
     }
   },
+  "goalReviewPatch": {
+    "revision": 1,
+    "originals": {
+      "chunks/chunk-KOH23F6U.ts": "e664f5ab49fdb08ad486c09d8965c10f3f7693997e7387f7c89380f5709dbf02",
+      "index.ts": "641e7297a7e4f7347a80ef65b7e39bc690e4c368d5cc2d91503c31b5210357c8",
+      "chunks/chunk-QVX27JEW.ts": "e540f7e81edf69f679568ce94f60092ccbd7746fb083de44b0559deb87cd5f55"
+    }
+  },
+  "webAccessPatch": {
+    "schemaVersion": 1,
+    "revision": 1,
+    "packagePath": "node_modules/pi-web-access",
+    "bundle": "dist/index.js",
+    "backupSuffix": ".pui-original",
+    "manifestSuffix": ".pui-manifest.json"
+  },
   "backgroundTasksPromptPatch": {
     "schemaVersion": 1,
-    "revision": 5,
+    "revision": 8,
     "packagePath": "node_modules/@99percentpeople/pi-background-tasks",
     "bundle": "index.min.js",
     "backupSuffix": ".pui-original",
@@ -213,7 +229,8 @@
   ],
   "retiredPiPackages": [
     "npm:@sting8k/pi-vcc",
-    "npm:pi-mcp-adapter"
+    "npm:pi-mcp-adapter",
+    "npm:pi-fff"
   ],
   "defaultTools": [
     "read",
@@ -288,23 +305,12 @@
       ]
     }
   },
-  "fff": {
-    "enabledFeatures": [
-      "autocomplete",
-      "builtInReadEnhancement",
-      "builtInGrepEnhancement"
-    ],
-    "retiredFeatures": [
-      "agentTools"
-    ]
-  },
   "configPaths": {
     "piSettings": "~/.pi/agent/settings.json",
     "piAgentDir": "~/.pi/agent",
     "piWebAccess": "~/.pi/web-search.json",
     "mcpShared": "~/.config/mcp/mcp.json",
     "mcpNative": "~/.pi/agent/mcp.json",
-    "piFffFeatures": "~/.pi/agent/extensions/pi-fff.json",
     "piGoal": "~/.pi/agent/pi-goal.json",
     "askUserQuestion": "~/.config/rpiv-ask-user-question/config.json",
     "puiSubagents": "~/.config/pui/subagents.json",

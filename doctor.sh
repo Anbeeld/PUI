@@ -92,7 +92,6 @@ pi list 2>&1 | grep -q pi-goal && status_line "package: pi-goal" "PASS" "" || st
 pi list 2>&1 | grep -q pi-accounts && status_line "package: pi-accounts" "PASS" "" || status_line "package: pi-accounts" "FAIL" ""
 pi list 2>&1 | grep -q pi-usage && status_line "package: pi-usage" "PASS" "" || status_line "package: pi-usage" "FAIL" ""
 pi list 2>&1 | grep -q rpiv-ask-user-question && status_line "package: rpiv-ask-user-question" "PASS" "" || status_line "package: rpiv-ask-user-question" "FAIL" ""
-pi list 2>&1 | grep -q pi-fff && status_line "package: pi-fff" "PASS" "" || status_line "package: pi-fff" "FAIL" ""
 pi list 2>&1 | grep -q pi-background-tasks && status_line "package: pi-background-tasks" "PASS" "" || status_line "package: pi-background-tasks" "FAIL" ""
 
 ASK_USER_CONFIG="$(node "$LIB" resolve-config-path "$(jget configPaths.askUserQuestion)" "$(jget askUserQuestion.configRelativePath)")"
@@ -103,24 +102,25 @@ else
   status_line "ask-user-question guidance" "FAIL" "missing or mismatched: $ASK_USER_CONFIG"
 fi
 
-PI_FFF_FEATURES="$(expand_path "$(jget configPaths.piFffFeatures)")"
-[ -f "$PI_FFF_FEATURES" ] && node -e 'const f=require(process.argv[1]),s=require(process.argv[2]),r=s.fff.retiredFeatures||[];if(!Array.isArray(f.enabledFeatures)||!s.fff.enabledFeatures.every(x=>f.enabledFeatures.includes(x))||r.some(x=>f.enabledFeatures.includes(x)))process.exit(1)' "$PI_FFF_FEATURES" "$STACK" && status_line "fff feature state" "PASS" "startup notices and custom agent tools disabled" || status_line "fff feature state" "WARN" "missing or incomplete"
 
-# pi-goal continuation limits and legacy patch cleanup
+# pi-goal continuation limits and completion review
 PI_GOAL="$(expand_path "$(jget configPaths.piGoal)")"
 if node "$LIB" verify-owned-fields "$PI_GOAL" continuationLimits "$(jget goal.continuationLimits)" >/dev/null 2>&1; then
   status_line "pi-goal continuation limits" "PASS" "matches stack.json"
 else
   status_line "pi-goal continuation limits" "FAIL" "automaticTurns or noProgressTurns missing or incorrect"
 fi
-if node "$SCRIPT_DIR/lib/pui-goal-patch.js" verify >/dev/null 2>&1; then
-  status_line "pi-goal native behavior" "PASS" "no legacy patch detected"
+if ! node "$SCRIPT_DIR/lib/pui-goal-patch.js" verify-review >/dev/null 2>&1; then
+  status_line "pi-goal completion review" "FAIL" "review patch missing or modified"
+elif review_policy="$(node "$SCRIPT_DIR/lib/pui-goal-patch.js" review-policy "$PI_GOAL" 2>/dev/null)"; then
+  status_line "pi-goal completion review" "PASS" "$review_policy for new goals"
 else
-  status_line "pi-goal native behavior" "FAIL" "legacy patch remains or package verification failed"
+  status_line "pi-goal completion review" "FAIL" "invalid review settings"
 fi
 
 [ -f "$PI_SETTINGS" ] && node -e 'const s=require(process.argv[1]);const r=["read","bash","edit","write","grep","find","ls"];for(const t of r)if(!Array.isArray(s.defaultTools)||s.defaultTools.indexOf(t)<0)process.exit(1)' "$PI_SETTINGS" && status_line "default tool set" "PASS" "" || status_line "default tool set" "WARN" "missing"
-for spec in $(node -e 'const s=require(process.argv[1]);for(const p of s.piPackages)console.log(p)' "$STACK"); do
+managed_packages="$(node "$SCRIPT_DIR/lib/pui-release.js" effective "$SCRIPT_DIR" piPackages)" || exit 1
+for spec in $managed_packages; do
   node -e 'const s=require(process.argv[1]);process.exit(Array.isArray(s.packages)&&s.packages.includes(process.argv[2])?0:1)' "$PI_SETTINGS" "$spec" 2>/dev/null && status_line "managed pin: $spec" "PASS" "" || status_line "managed pin: $spec" "FAIL" ""
 done
 [ -f "$PI_WEB_ACCESS" ] && node -e 'const w=require(process.argv[1]);if(w.searchRouting.providers.indexOf("duckduckgo")<0||w.fetchRouting.allowRemoteHostedProviders!==false)process.exit(1)' "$PI_WEB_ACCESS" && status_line "web routing" "PASS" "duckduckgo+http" || status_line "web routing" "WARN" "missing"
@@ -136,6 +136,11 @@ if node "$SCRIPT_DIR/lib/pui-background-tasks-patch.js" verify >/dev/null 2>&1; 
   status_line "pi-background-tasks patch" "PASS" "compact guidance; isolated state; idle activity; PTY kill guard"
 else
   status_line "pi-background-tasks patch" "FAIL" "missing or drifted"
+fi
+if node "$SCRIPT_DIR/lib/pui-web-access-patch.js" verify >/dev/null 2>&1; then
+  status_line "pi-web-access patch" "PASS" "provider search limits"
+else
+  status_line "pi-web-access patch" "FAIL" "missing or drifted"
 fi
 if node "$SCRIPT_DIR/lib/pui-native-check.js" verify "$PI_AGENT_DIR/npm" >/dev/null 2>&1; then
   status_line "pi-background-tasks native" "PASS" "node-pty loads"

@@ -118,7 +118,6 @@ PI_SETTINGS="$(expand_path "$(jget configPaths.piSettings)")"
 PI_WEB_ACCESS="$(node_config resolve-web-config-path "$(jget configPaths.piWebAccess)" "$(jget configPaths.piAgentDir)")" || { echo "  web config path resolution failed" >&2; exit 1; }
 MCP_NATIVE="$(expand_path "$(jget configPaths.mcpNative)")"
 MCP_SHARED="$(expand_path "$(jget configPaths.mcpShared)")"
-PI_FFF_FEATURES="$(expand_path "$(jget configPaths.piFffFeatures)")"
 PI_GOAL="$(expand_path "$(jget configPaths.piGoal)")"
 PUI_SUBAGENTS_CONFIG="$(expand_path "$(jget configPaths.puiSubagents)")"
 PUI_REASONING_SUMMARIES="$(expand_path "$(jget configPaths.puiReasoningSummaries)")"
@@ -180,10 +179,11 @@ if [ "$G1" != "1" ]; then
 fi
 
 # ---- Phase 2: preserve (G2) ----
+managed_packages="$(node "$SCRIPT_DIR/lib/pui-release.js" effective "$SCRIPT_DIR" piPackages)" || exit 1
 write_phase 2 "preserve existing state"
 G2=1
 node "$LIB" assert-safe-mcp-backup "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || exit 1
-for f in "$PI_SETTINGS" "$PI_WEB_ACCESS" "$MCP_NATIVE" "$MCP_SHARED" "$PI_FFF_FEATURES" "$PI_GOAL" "$ASK_USER_CONFIG" "$PUI_SUBAGENTS_CONFIG" "$PUI_REASONING_SUMMARIES" "$PUI_SESSION_TITLES" "$PUI_MODEL_POLICY_CONFIG"; do
+for f in "$PI_SETTINGS" "$PI_WEB_ACCESS" "$MCP_NATIVE" "$MCP_SHARED" "$PI_GOAL" "$ASK_USER_CONFIG" "$PUI_SUBAGENTS_CONFIG" "$PUI_REASONING_SUMMARIES" "$PUI_SESSION_TITLES" "$PUI_MODEL_POLICY_CONFIG"; do
   if [ -f "$f" ]; then
     BK="$(node_config backup "$f" | tail -1)" || { echo "  backup failed: $f" >&2; G2=0; continue; }
     echo "  backed up: $BK"
@@ -404,7 +404,7 @@ for spec in $configured; do
   echo "  retiring $spec"
   if ! run_pi_bounded remove "$spec"; then echo "  FAILED to retire: $spec"; exit 1; fi
 done
-for spec in $(node -e 'const s=require(process.argv[1]);for(const p of s.piPackages)console.log(p)' "$STACK"); do
+for spec in $managed_packages; do
   echo "  pi install $spec"
   if run_pi_bounded --quiet-success install "$spec"; then
     echo "    reconciled managed extension $spec"
@@ -459,11 +459,11 @@ else
   echo "  subagent model mapping reconciliation failed" >&2; G4=0
 fi
 
-# Apply stack-owned continuation limits and retire any owned legacy pi-goal patch.
+# Apply stack-owned continuation limits and migrate verified legacy ownership to goal review.
 GOAL_CFG="$(jget goal)"
 node_config merge-object "$PI_GOAL" "$GOAL_CFG" >/dev/null || { echo "  pi-goal settings merge failed" >&2; G4=0; }
-node "$SCRIPT_DIR/lib/pui-goal-patch.js" remove >/dev/null || { echo "  pi-goal legacy cleanup failed" >&2; gate G4 "packages" 0; exit 1; }
-node "$SCRIPT_DIR/lib/pui-goal-patch.js" verify >/dev/null || { echo "  pi-goal verification failed" >&2; gate G4 "packages" 0; exit 1; }
+node "$SCRIPT_DIR/lib/pui-goal-patch.js" apply-review >/dev/null || { echo "  pi-goal review installation failed" >&2; gate G4 "packages" 0; exit 1; }
+node "$SCRIPT_DIR/lib/pui-goal-patch.js" verify-review >/dev/null || { echo "  pi-goal verification failed" >&2; gate G4 "packages" 0; exit 1; }
 
 # Verify the node-pty native binding for @99percentpeople/pi-background-tasks.
 # node-pty ships prebuilds, so this usually passes; if not, approve and rebuild it.
@@ -479,6 +479,12 @@ if ! node "$SCRIPT_DIR/lib/pui-background-tasks-patch.js" apply >/dev/null 2>&1;
 else
   echo "  pi-background-tasks guidance, runtime isolation, idle activity, and PTY kill guard applied"
 fi
+if ! node "$SCRIPT_DIR/lib/pui-web-access-patch.js" apply >/dev/null 2>&1; then
+  echo "  pi-web-access compatibility patch could not be applied (version or bundle drift); install aborted." >&2
+  G4=0
+else
+  echo "  pi-web-access provider search limits applied"
+fi
 # Apply PUI's subagent taxonomy, capabilities, routing, model, and reasoning policy.
 if ! node "$SCRIPT_DIR/lib/pui-subagents-patch.js" apply >/dev/null 2>&1; then
   echo "  pi-subagents policy patch could not be applied (version or metadata drift); install aborted." >&2
@@ -489,15 +495,6 @@ fi
 pi list 2>&1 | sed 's/^/    /' || true
 gate G4 "packages" "$G4"
 if [ "$G4" != "1" ]; then exit 1; fi
-
-# Configure pi-fff feature state: suppress startup notices while keeping
-# fuzzy path resolution, content search, and autocomplete active. Remove
-# retired custom agent tools from an existing PUI feature configuration.
-FFF_CFG="$(node -e 'const s=require(process.argv[1]);process.stdout.write(JSON.stringify({enabledFeatures:s.fff.enabledFeatures}))' "$STACK")"
-node_config merge-object "$PI_FFF_FEATURES" "$FFF_CFG" >/dev/null || { echo "  pi-fff feature state merge failed" >&2; exit 1; }
-FFF_RETIRED="$(node -e 'const s=require(process.argv[1]);process.stdout.write(JSON.stringify(s.fff.retiredFeatures||[]))' "$STACK")"
-node_config remove-array-items "$PI_FFF_FEATURES" enabledFeatures "$FFF_RETIRED" >/dev/null || { echo "  pi-fff retired feature removal failed" >&2; exit 1; }
-echo "  pi-fff feature state configured (startup notices disabled; custom agent tools disabled)"
 
 # ---- Phase 5: default tools (G5) ----
 write_phase 5 "native filesystem tools"
@@ -687,7 +684,7 @@ PI_VER="$(pi --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
 PW_CA="$(resolve_piweb_ca_ver)"
 if [ -n "$PW_CA" ] && [ "$PI_VER" = "$PW_CA" ]; then SMOKE+=("[PASS] 3. runtime parity ($PI_VER)"); else SMOKE+=("[WARN] 3. runtime parity pi=$PI_VER piweb=${PW_CA:-unresolved}"); fi
 PI_LIST="$(pi list 2>&1 || true)"
-echo "$PI_LIST" | grep -q pi-subagents && echo "$PI_LIST" | grep -q pi-web-access && echo "$PI_LIST" | grep -q pi-goal && echo "$PI_LIST" | grep -q pi-accounts && echo "$PI_LIST" | grep -q pi-usage && echo "$PI_LIST" | grep -q rpiv-ask-user-question && echo "$PI_LIST" | grep -q pi-fff && echo "$PI_LIST" | grep -q pi-background-tasks && SMOKE+=("[PASS] 4. all packages visible") || { SMOKE+=("[FAIL] 4. missing packages"); G9=0; }
+echo "$PI_LIST" | grep -q pi-subagents && echo "$PI_LIST" | grep -q pi-web-access && echo "$PI_LIST" | grep -q pi-goal && echo "$PI_LIST" | grep -q pi-accounts && echo "$PI_LIST" | grep -q pi-usage && echo "$PI_LIST" | grep -q rpiv-ask-user-question && echo "$PI_LIST" | grep -q pi-background-tasks && SMOKE+=("[PASS] 4. all packages visible") || { SMOKE+=("[FAIL] 4. missing packages"); G9=0; }
 node -e 'const s=require(process.argv[1]);const r=["read","bash","edit","write","grep","find","ls"];for(const t of r)if(!Array.isArray(s.defaultTools)||s.defaultTools.indexOf(t)<0)process.exit(1)' "$PI_SETTINGS" && SMOKE+=("[PASS] 5/6. defaultTools present") || { SMOKE+=("[FAIL] 5/6. missing defaultTools"); G9=0; }
 node -e 'const w=require(process.argv[1]);if(w.searchRouting.providers.indexOf("duckduckgo")<0||w.fetchRouting.allowRemoteHostedProviders!==false)process.exit(1)' "$PI_WEB_ACCESS" && SMOKE+=("[PASS] 7/8. keyless web configured") || { SMOKE+=("[FAIL] 7/8. keyless web"); G9=0; }
 node "$LIB" verify-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null && SMOKE+=("[PASS] 11. playwright MCP present") || { SMOKE+=("[FAIL] 11. playwright MCP"); G9=0; }

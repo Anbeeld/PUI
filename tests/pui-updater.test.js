@@ -10,7 +10,7 @@ const installedVersion = require(path.join(repoRoot, "package.json")).version;
 const {
   chooseStableUpdate,
   detachedSpawnOptions,
-  backupBackgroundTaskFilesForStacks,
+  backupPackagePatchFilesForStacks,
   backupSubagentFilesForStacks,
   backupConfigFiles,
   backupConfigFilesForStacks,
@@ -550,7 +550,7 @@ test("transaction rollback removes a newly introduced skill-loader directory", (
   assert.equal(fs.existsSync(live), false);
 });
 
-test("transaction rollback restores the background-task bundle and ownership sidecars", (t) => {
+test("transaction rollback restores background and web bundles and ownership sidecars", (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-background-transaction-"));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const npmRoot = path.join(temp, "npm");
@@ -565,8 +565,10 @@ test("transaction rollback restores the background-task bundle and ownership sid
     manifestSuffix: ".pui-manifest.json",
   };
 
-  const backups = backupBackgroundTaskFilesForStacks(
-    [{}, { backgroundTasksPromptPatch: patch }],
+  const backups = backupPackagePatchFilesForStacks(
+    [{}, { backgroundTasksPromptPatch: patch, webAccessPatch: {
+      ...patch, packagePath: "node_modules/pi-web-access", bundle: "dist/index.js",
+    } }],
     path.join(temp, "backups"),
     npmRoot,
   );
@@ -574,12 +576,19 @@ test("transaction rollback restores the background-task bundle and ownership sid
     ["index.min.js", true],
     ["index.min.js.pui-original", false],
     ["index.min.js.pui-manifest.json", false],
+    ["index.js", false],
+    ["index.js.pui-original", false],
+    ["index.js.pui-manifest.json", false],
   ]);
 
+  const webBundle = path.join(npmRoot, "node_modules/pi-web-access/dist/index.js");
+  fs.mkdirSync(path.dirname(webBundle), { recursive: true });
+  fs.writeFileSync(webBundle, "patched search");
   fs.writeFileSync(bundle, "patched bundle");
   fs.writeFileSync(`${bundle}.pui-original`, "original bundle");
   fs.writeFileSync(`${bundle}.pui-manifest.json`, "owned");
   restoreConfigFiles(backups);
+  assert.equal(fs.existsSync(webBundle), false);
   assert.equal(fs.readFileSync(bundle, "utf8"), "original bundle");
   assert.equal(fs.existsSync(`${bundle}.pui-original`), false);
   assert.equal(fs.existsSync(`${bundle}.pui-manifest.json`), false);
@@ -1542,7 +1551,7 @@ test("rollback refuses healthy old identity with wrong installed package version
   const stack = structuredClone(require("../stack.json"));
   const globalRoot = path.join(modules, "global");
   for (const [key, pkg] of Object.entries(stack.upstream)) {
-    if (key === "browserAutomation") continue;
+    if (key === "browserAutomation" || key === "fuzzyFileFinder") continue;
     const root = ["agentRuntime", "gui"].includes(key) ? globalRoot : modules;
     const dir = path.join(root, pkg.npm);
     fs.mkdirSync(dir, { recursive: true });
@@ -1568,4 +1577,6 @@ test("rollback refuses healthy old identity with wrong installed package version
   await assert.rejects(recover("1.3.6"), /pi-mcp-adapter/);
   fs.writeFileSync(files[1][0], '{"name":"pi-mcp-adapter","version":"2.29.0"}');
   await recover("1.3.6");
+  stack.retiredPiPackages = stack.retiredPiPackages.filter(spec => spec !== "npm:pi-fff");
+  await assert.rejects(recover("1.3.6"), /pi-fff/);
 });

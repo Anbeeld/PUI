@@ -181,7 +181,6 @@ $piAgentDir = Expand-Path $Stack.configPaths.piAgentDir
 $piSettings = Expand-Path $Stack.configPaths.piSettings
 $mcpNative = Expand-Path $Stack.configPaths.mcpNative
 $mcpShared = Expand-Path $Stack.configPaths.mcpShared
-$piFffFeatures = Expand-Path $Stack.configPaths.piFffFeatures
 $piGoalSettings = Expand-Path $Stack.configPaths.piGoal
 $puiSubagentsConfig = Expand-Path $Stack.configPaths.puiSubagents
 $puiReasoningSummaries = Expand-Path $Stack.configPaths.puiReasoningSummaries
@@ -236,6 +235,8 @@ if (-not $g1) {
 # ----------------------------------------------------------------------------
 # Phase 2 — preserve existing state (G2)
 # ----------------------------------------------------------------------------
+$pkgs = @(& node (Join-Path $ScriptDir "lib\pui-release.js") effective $ScriptDir piPackages)
+if ($LASTEXITCODE -ne 0) { exit 1 }
 Write-Phase 2 "preserve existing state"
 $g2 = $true
 $piWebAccess = [string](& node $Lib "resolve-web-config-path" ([string]$Stack.configPaths.piWebAccess) ([string]$Stack.configPaths.piAgentDir))
@@ -248,7 +249,7 @@ $askUserConfig = $askUserConfig.Trim()
 if ($askResolveExit -ne 0 -or -not $askUserConfig) { Write-Host "  ask-user-question config path resolution failed: $askUserConfig" -ForegroundColor Red; exit 1 }
 & node $Lib "assert-safe-mcp-backup" $mcpNative $mcpShared $piSettings | Out-Null
 if ($LASTEXITCODE -ne 0) { exit 1 }
-$filesToChange = @($piSettings, $piWebAccess, $mcpNative, $mcpShared, $piFffFeatures, $piGoalSettings, $askUserConfig, $puiSubagentsConfig, $puiReasoningSummaries, $puiSessionTitles, $puiModelPolicy) | Select-Object -Unique
+$filesToChange = @($piSettings, $piWebAccess, $mcpNative, $mcpShared, $piGoalSettings, $askUserConfig, $puiSubagentsConfig, $puiReasoningSummaries, $puiSessionTitles, $puiModelPolicy) | Select-Object -Unique
 foreach ($f in $filesToChange) {
   if (Test-Path $f) {
     $bk = Invoke-NodeConfig -CfgArgs @("backup", $f)
@@ -463,7 +464,6 @@ if ($LASTEXITCODE -ne 0) { Write-Host "  Pi Web update integration finalization 
 # ----------------------------------------------------------------------------
 Write-Phase 4 "Pi packages"
 $g4 = $true
-$pkgs = $Stack.piPackages
 # Remove packages that PUI previously managed but has explicitly retired.
 $configured = if (Test-Path -LiteralPath $piSettings) { (Get-Content -LiteralPath $piSettings -Raw | ConvertFrom-Json).packages } else { @() }
 foreach ($spec in @($Stack.retiredPiPackages)) {
@@ -552,7 +552,7 @@ try {
 if ($r.exit -ne 0) { Write-Host "  subagent model mapping reconciliation failed: $($r.out)" -ForegroundColor Red; $g4 = $false }
 else { Write-Host "  subagent fuzzy model mappings configured: $puiSubagentsConfig" }
 
-# Apply stack-owned continuation limits and retire any owned legacy pi-goal patch.
+# Apply stack-owned continuation limits and migrate verified legacy ownership to goal review.
 $goalCfg = $Stack.goal | ConvertTo-Json -Depth 10 -Compress
 $goalCfgFile = [System.IO.Path]::GetTempFileName()
 [System.IO.File]::WriteAllText($goalCfgFile, $goalCfg, [System.Text.UTF8Encoding]::new($false))
@@ -561,10 +561,10 @@ Remove-Item $goalCfgFile -Force -ErrorAction SilentlyContinue
 if ($r.exit -ne 0) { Write-Host "  pi-goal settings merge failed: $($r.out)" -ForegroundColor Red; $g4 = $false }
 $goalPatchScript = Join-Path $ScriptDir "lib\pui-goal-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try { & node $goalPatchScript remove 2>&1 | ForEach-Object { Write-Host "    $_" }; $goalPatchExit = $LASTEXITCODE }
+try { & node $goalPatchScript apply-review 2>&1 | ForEach-Object { Write-Host "    $_" }; $goalPatchExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($goalPatchExit -ne 0) { Write-Host "  pi-goal legacy cleanup failed" -ForegroundColor Red; Write-Gate G4 "packages" $false; exit 1 }
-& node $goalPatchScript verify | Out-Null
+if ($goalPatchExit -ne 0) { Write-Host "  pi-goal review installation failed" -ForegroundColor Red; Write-Gate G4 "packages" $false; exit 1 }
+& node $goalPatchScript verify-review | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Host "  pi-goal verification failed" -ForegroundColor Red; Write-Gate G4 "packages" $false; exit 1 }
 
 # Verify the node-pty native binding for @99percentpeople/pi-background-tasks.
@@ -580,6 +580,12 @@ try { & node $backgroundPatch apply 2>&1 | ForEach-Object { Write-Host "    $_" 
 finally { $ErrorActionPreference = $prev }
 if ($backgroundPatchExit -ne 0) { Write-Host "  pi-background-tasks compatibility patch could not be applied (version or bundle drift); install aborted." -ForegroundColor Red; $g4 = $false }
 else { Write-Host "  pi-background-tasks guidance, runtime isolation, idle activity, and PTY kill guard applied" }
+$webAccessPatch = Join-Path $ScriptDir "lib\pui-web-access-patch.js"
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { & node $webAccessPatch apply 2>&1 | ForEach-Object { Write-Host "    $_" }; $webAccessPatchExit = $LASTEXITCODE }
+finally { $ErrorActionPreference = $prev }
+if ($webAccessPatchExit -ne 0) { Write-Host "  pi-web-access compatibility patch could not be applied (version or bundle drift); install aborted." -ForegroundColor Red; $g4 = $false }
+else { Write-Host "  pi-web-access provider search limits applied" }
 $subagentsPatch = Join-Path $ScriptDir "lib\pui-subagents-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $subagentsPatch apply 2>&1 | Out-Null; $subagentsPatchExit = $LASTEXITCODE }
@@ -590,30 +596,12 @@ else { Write-Host "  pi-subagents policy applied" }
 $r = Invoke-PiBounded -PiArgs @("list")
 if ($r.exit -eq 0) {
   Write-Host "  pi list:"; $r.out -split "`n" | ForEach-Object { if ($_) { Write-Host "    $_" } }
-  foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) {
+  foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-background-tasks")) {
     if ($r.out -notmatch $p) { Write-Host "  package not visible: $p" -ForegroundColor Yellow }
   }
 } else { Write-Host "  pi list failed: $($r.out)" -ForegroundColor Yellow }
 Write-Gate G4 "packages" $g4
 if (-not $g4) { exit 1 }
-
-# Configure pi-fff feature state: suppress startup notices while keeping
-# fuzzy path resolution, content search, and autocomplete active. Remove
-# retired custom agent tools from an existing PUI feature configuration.
-$fffCfg = @{ enabledFeatures = @($Stack.fff.enabledFeatures) } | ConvertTo-Json -Depth 10 -Compress
-$fffCfgFile = [System.IO.Path]::GetTempFileName()
-[System.IO.File]::WriteAllText($fffCfgFile, $fffCfg, [System.Text.UTF8Encoding]::new($false))
-$r = Invoke-NodeConfig -CfgArgs @("merge-object", $piFffFeatures, "@$fffCfgFile")
-Remove-Item $fffCfgFile -Force -ErrorAction SilentlyContinue
-if ($r.exit -ne 0) { Write-Host "  pi-fff feature state merge failed: $($r.out)" -ForegroundColor Red; exit 1 }
-$fffRetired = ConvertTo-Json -InputObject @($Stack.fff.retiredFeatures) -Depth 10 -Compress
-$fffRetiredFile = [System.IO.Path]::GetTempFileName()
-try {
-  [System.IO.File]::WriteAllText($fffRetiredFile, $fffRetired, [System.Text.UTF8Encoding]::new($false))
-  $r = Invoke-NodeConfig -CfgArgs @("remove-array-items", $piFffFeatures, "enabledFeatures", "@$fffRetiredFile")
-} finally { Remove-Item $fffRetiredFile -Force -ErrorAction SilentlyContinue }
-if ($r.exit -ne 0) { Write-Host "  pi-fff retired feature removal failed: $($r.out)" -ForegroundColor Red; exit 1 }
-Write-Host "  pi-fff feature state configured (startup notices disabled; custom agent tools disabled)"
 
 # ----------------------------------------------------------------------------
 # Phase 5 — Pi default tools (G5)
@@ -803,7 +791,7 @@ $piListStr = ""
 if ($r.exit -eq 0) {
   $piListStr = $r.out
   $allPkg = $true
-  foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) { if ($r.out -notmatch $p) { $allPkg = $false } }
+  foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-background-tasks")) { if ($r.out -notmatch $p) { $allPkg = $false } }
   if ($allPkg) { $smoke += "[PASS] 4. all required packages visible" } else { $smoke += "[FAIL] 4. missing packages"; $g9 = $false }
 } else { $smoke += "[FAIL] 4. pi list failed"; $g9 = $false }
 

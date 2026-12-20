@@ -1,7 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { registerPuiSkillLoader } from "./core.ts";
+import { defaultPythonIO, registerPuiSkillLoader } from "./core.ts";
 
 export default function puiSkillLoader(pi: ExtensionAPI) {
+  defaultPythonIO(process.platform, process.env);
   registerPuiSkillLoader(pi, Type);
 }

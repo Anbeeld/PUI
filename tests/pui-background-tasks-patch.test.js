@@ -122,7 +122,10 @@ function fixtureBundle() {
   const tools = Object.entries(ORIGINAL).map(([name, tool]) =>
     `y({name:${JSON.stringify(name)},description:${JSON.stringify(tool.description)},promptSnippet:${JSON.stringify(tool.snippet)},promptGuidelines:${JSON.stringify(tool.guidelines)},parameterDescriptions:${JSON.stringify(tool.parameters)}});`
   ).join("");
-  return `${imports}let h=new Set,appendTaskSnapshotEntry=null,retainedTask="";import{basename as __puiLateImport}from"node:path";function __puiFixturePty(D){let x;x={kind:"pty",pid:D.pid,pty:D};return x}function r0(f,$={}){const y=tool=>f.registerTool(tool);const snapshotAppender=(task)=>f.appendEntry(task);appendTaskSnapshotEntry=snapshotAppender;f.on("session_start",async(z,R)=>{retainedTask=f.instanceId;appendTaskSnapshotEntry=snapshotAppender});f.on("before_agent_start",()=>appendTaskSnapshotEntry?.(retainedTask));f.on("session_shutdown",async(z,R)=>{retainedTask="";appendTaskSnapshotEntry=null});${tools}}export{r0 as default};\n//# sourceMappingURL=index.min.js.map\n`;
+  const kill = 'async function kill(M,z){if(!M)return{content:[{type:"text",text:`Task not found: ${z.id}`}],details:{}};if(await M.transportExitPending?.catch(()=>{}),!g(M))return;let U=z.force?"SIGKILL":"SIGTERM";try{await Bf(M,U,R),await d(M,R)}catch(j){return{details:{id:M.id,name:M.name,...O(M)}}}return await p(M,z.force?500:2500)}';
+  const widget = 'function widget(y,B,If){let M=B?"to collapse":"to expand",U=y.length>If.collapsedTaskLimit?" · Ctrl+O "+M:"";return y.length+" background tasks"+U}';
+  const runtime = 'async function Bf(task,signal){await task.send(signal)}async function d(){}async function p(){}function n(f){return f==="completed"||f==="failed"||f==="stopped"}';
+  return `${imports}${runtime}${kill}${widget}let h=new Set,appendTaskSnapshotEntry=null,retainedTask="";import{basename as __puiLateImport}from"node:path";function __puiFixturePty(D){let x;x={kind:"pty",pid:D.pid,pty:D};return x}function r0(f,$={}){f.running=h;f.widget=widget;const y=tool=>f.registerTool(tool);const snapshotAppender=(task)=>f.appendEntry(task);appendTaskSnapshotEntry=snapshotAppender;f.on("session_start",async(z,R)=>{retainedTask=f.instanceId;appendTaskSnapshotEntry=snapshotAppender});f.on("before_agent_start",()=>appendTaskSnapshotEntry?.(retainedTask));f.on("session_shutdown",async(z,R)=>{retainedTask="";appendTaskSnapshotEntry=null});${tools}}export{r0 as default};\n//# sourceMappingURL=index.min.js.map\n`;
 }
 
 async function importFixture(text, dir, name) {
@@ -160,6 +163,36 @@ function makePackage(version = "2.2.0") {
   fs.writeFileSync(path.join(dir, "index.min.js"), fixtureBundle(), "utf8");
   return dir;
 }
+
+test("bg_kill patches both factories and rejects signal-handler drift", () => {
+  const { patchText } = patchModule();
+  const original = fixtureBundle();
+  const result = patchText(original);
+  assert.equal(result.text.split("isError:true").length - 1, 4);
+  assert.equal(result.text.split("status:M.status,signal:U").length - 1, 2);
+  assert.equal(patchText(original.replace("Bf(M,U,R)", "Cf(M,U,R)")).reason, "runtime-anchor-drift");
+  assert.equal(patchText(original.replace("z.force?500", "z.force?600")).reason, "runtime-anchor-drift");
+});
+
+test("only Pi Web omits the background task widget shortcut and separator", async (t) => {
+  const { patchText } = patchModule();
+  const source = fixtureBundle();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-widget-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const loaded = await importFixture(patchText(source).text, dir, "widget");
+  const { pi } = createFixturePi("widget");
+  loaded.default(pi);
+  const render = (expanded, collapsedTaskLimit = 0) => pi.widget([1, 2], expanded, { collapsedTaskLimit });
+  assert.equal(render(false), "2 background tasks · Ctrl+O to expand");
+  assert.equal(render(true), "2 background tasks · Ctrl+O to collapse");
+  assert.equal(render(false, 2), "2 background tasks");
+  const broker = Symbol.for("pui.session-broker.v1");
+  globalThis[broker] = {};
+  t.after(() => { delete globalThis[broker]; });
+  assert.equal(render(false), "2 background tasks");
+  assert.equal(render(true), "2 background tasks");
+  assert.equal(patchText(source.replace("to expand", "expand")).reason, "runtime-anchor-drift");
+});
 
 test("patchText replaces the complete background-task model guidance", () => {
   const { patchText, PUI_GUIDELINES, PUI_TOOL_METADATA, SENTINEL } = patchModule();
@@ -200,6 +233,44 @@ test("patchText publishes session-scoped background activity and guards PTY tear
   assert.match(result.text, /sessionManager\.getSessionId\(\)/);
   assert.match(result.text, /Symbol\.for\(/);
   assert.match(result.text, /pty:__puiMakePtyKillIdempotent\(/);
+});
+
+test("stopAll snapshots one live session, coalesces clicks, and reports partial failures", async (t) => {
+  const { patchText, BACKGROUND_ACTIVITY_SYMBOL } = patchModule();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-stop-all-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const loaded = await importFixture(patchText(fixtureBundle()).text, dir, "stop");
+  const start = async (id) => {
+    const instance = createFixturePi(id);
+    loaded.default(instance.pi);
+    await instance.emit("session_start");
+    t.after(() => instance.emit("session_shutdown"));
+    return instance.pi.running;
+  };
+  const a = await start("a");
+  const b = await start("b");
+  const activity = globalThis[Symbol.for(BACKGROUND_ACTIVITY_SYMBOL)].get("a");
+  const calls = [];
+  const task = (id) => ({ status: "running", send(signal) { calls.push([id, signal]); } });
+  b.add(task("other"));
+  a.add({ ...task("good"), send(signal) { calls.push(["good", signal]); this.status = "stopped"; a.delete(this); } });
+  a.add({ status: "running", send() { throw Error("mock failure"); } });
+  a.add(task("slow"));
+  const finished = task("finished");
+  a.add(finished);
+  const result = activity.stopAll();
+  const duplicate = activity.stopAll();
+  a.add(task("late"));
+  finished.status = "completed";
+  a.delete(finished);
+  assert.deepEqual(await result, { requested: 4, stopped: 2, failed: 1, stillRunning: 1 });
+  assert.deepEqual(await duplicate, await result);
+  assert.deepEqual(calls, [["good", "SIGTERM"], ["slow", "SIGTERM"]]);
+  assert.equal(activity(), true);
+  const replacement = await start("a");
+  replacement.add(task("replacement"));
+  await assert.rejects(activity.stopAll(), /session/i);
+  assert.equal(calls.length, 2);
 });
 
 test("patchText isolates cached extension factory instances", async (t) => {

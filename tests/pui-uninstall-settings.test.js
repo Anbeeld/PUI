@@ -36,6 +36,7 @@ for (const ps of [false, true]) {
 $ErrorActionPreference = "Stop"
 $Full = $${full}
 $Lib = $env:TEST_HELPER
+$ScriptDir = $env:TEST_REPO_ROOT
 $Stack = @{configPaths=@{piSettings="settings.json";mcpNative="native.json"}}
 function Expand-Path($p) { return $p }
 ${preflight}
@@ -44,6 +45,7 @@ Write-Output "mutation reached"
 set -euo pipefail
 FULL=${Number(full)}
 LIB="$TEST_HELPER"
+SCRIPT_DIR="$TEST_REPO_ROOT"
 jget() { if [ "$1" = configPaths.mcpNative ]; then echo native.json; else echo settings.json; fi; }
 expand_path() { echo "$1"; }
 ${preflight}
@@ -51,7 +53,7 @@ echo "mutation reached"
 `;
       const result = spawnSync(shell, ps ? ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(probe, "utf16le").toString("base64")] : ["-s"], {
         cwd: dir, input: ps ? undefined : probe, encoding: "utf8", timeout: 15000, windowsHide: true,
-        env: { ...process.env, TEST_HELPER: helper },
+        env: { ...process.env, TEST_HELPER: helper, TEST_REPO_ROOT: path.resolve(__dirname, "..") },
       });
       const fail = ["backup-error", "malformed", "scalar", "null", "unsafe-native", "unsafe-settings", "malformed-native", "malformed-native-integration-only"].includes(scenario);
       assert.equal(result.status, fail ? 1 : 0, scenario + result.stderr);

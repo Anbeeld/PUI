@@ -72,37 +72,51 @@ async function configure(pi, skill, prompt) {
   }, {});
 }
 
-test("structured prompts restore Pi read metadata and omit only pi-fff's extra grep rules", async () => {
+test("structured prompts steer stock discovery tools without adding rules or changing custom snippets", async () => {
   const { registerPuiSkillLoader } = await loadCore();
-  const pi = fakePi(["read", "grep"]);
-  pi.getAllTools = () => [{ name: "read", description: "Read. Accepts approximate file paths and resolves them with fff before reading." }];
+  const pi = fakePi(["read", "grep", "find", "bash"]);
   registerPuiSkillLoader(pi, fakeType());
-  const options = {
-    sections: {}, skills: [],
-    toolSnippets: { grep: "Search file contents (FFF-backed) with optional path/glob scope." },
-    toolGuidelines: { grep: [
-      "Prefer simple literal patterns over complex regex when possible.",
-      "Use path/glob/constraints to narrow scope before trying another grep.",
-      "Use outputMode=files_with_matches when content output is too noisy.",
-      "After one or two good greps, read the best matching file.",
-      "User rule",
-    ] },
+  const stock = {
+    read: "Read file contents",
+    grep: "Search file contents for patterns (respects .gitignore)",
+    find: "Find files by glob pattern (respects .gitignore)",
+    bash: "Execute bash commands (ls, grep, find, etc.)",
   };
-  const start = () => pi.handler("before_agent_start")({ systemPromptOptions: options }, {});
-  start();
-  start();
-  assert.equal(options.toolSnippets.read, "Read file contents");
-  assert.deepEqual(options.toolGuidelines.read, ["Use read to examine files instead of cat or sed."]);
-  assert.deepEqual(options.toolGuidelines.grep, ["User rule"]);
-  options.toolSnippets.read = "Custom read";
-  options.toolGuidelines.read = ["Custom rule"];
-  start();
-  assert.equal(options.toolSnippets.read, "Custom read");
-  assert.deepEqual(options.toolGuidelines.read, ["Custom rule"]);
-  pi.getAllTools = () => [{ name: "read", description: "Other reader" }];
-  delete options.toolSnippets.read;
-  start();
-  assert.equal(options.toolSnippets.read, undefined);
+  const start = (options) => pi.handler("before_agent_start")({ systemPromptOptions: options }, {});
+  const options = { sections: {}, toolSnippets: { ...stock }, toolGuidelines: { read: ["User rule"] } };
+  start(options);
+  const once = structuredClone(options);
+  start(options);
+  assert.deepEqual(options, once);
+  assert.deepEqual(options.toolGuidelines, { read: ["User rule"] });
+  assert.deepEqual(options.toolSnippets, {
+    read: "Read relevant lines (offset, limit)",
+    grep: "Prefer for scoped content search (respects .gitignore)",
+    find: "Prefer for globs in directories (respects .gitignore)",
+    bash: "Run commands. Prefer rg for recursive shell searches if available",
+  });
+  for (const override of [{ customPrompt: "Custom" }, { forceSystemPrompt: "Forced" }]) {
+    const custom = { sections: {}, ...override, toolSnippets: { ...stock } };
+    start(custom);
+    assert.deepEqual(custom.toolSnippets, stock);
+  }
+  const custom = { sections: {}, toolSnippets: { read: "Custom read", grep: "External search" } };
+  start(custom);
+  assert.deepEqual(custom.toolSnippets, { read: "Custom read", grep: "External search" });
+});
+
+test("Python pipe encoding defaults only on Windows without explicit overrides", async () => {
+  const { defaultPythonIO } = await loadCore();
+  for (const [platform, env] of [
+    ["linux", {}], ["win32", { PYTHONIOENCODING: "cp1252" }], ["win32", { PYTHONUTF8: "0" }],
+  ]) {
+    const before = { ...env };
+    defaultPythonIO(platform, env);
+    assert.deepEqual(env, before);
+  }
+  const env = {};
+  defaultPythonIO("win32", env);
+  assert.deepEqual(env, { PYTHONIOENCODING: "utf-8" });
 });
 
 test("initial load returns SKILL.md and a compact sorted reference list", async (t) => {

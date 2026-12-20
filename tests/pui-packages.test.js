@@ -4,7 +4,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const repoRoot = path.resolve(__dirname, "..");
-const stack = require(path.join(repoRoot, "stack.json"));
+const { effectiveStack } = require("../lib/pui-release.js");
+const stack = effectiveStack(require(path.join(repoRoot, "stack.json")));
 
 test("PUI manages pi-goal and retires pi-vcc", () => {
   assert.equal(stack.upstream.goal.npm, "@narumitw/pi-goal");
@@ -19,10 +20,9 @@ test("PUI manages pi-goal and retires pi-vcc", () => {
     "npm:@narumitw/pi-accounts@0.54.13",
     "npm:@narumitw/pi-usage@0.71.3",
     "npm:@juicesharp/rpiv-ask-user-question@2.16.0",
-    "npm:pi-fff@0.1.14",
     "npm:@99percentpeople/pi-background-tasks@2.2.0",
   ]);
-  assert.deepEqual(stack.retiredPiPackages, ["npm:@sting8k/pi-vcc", "npm:pi-mcp-adapter"]);
+  assert.deepEqual(stack.retiredPiPackages, ["npm:@sting8k/pi-vcc", "npm:pi-mcp-adapter", "npm:pi-fff"]);
   assert.equal("compaction" in stack.upstream, false);
   assert.equal("piVcc" in stack.configPaths, false);
   assert.equal(stack.piPackages.some((spec) => /ogul|compaction/i.test(spec)), false);
@@ -115,22 +115,15 @@ test("PUI manages usage tracking", () => {
   }
 });
 
-test("PUI manages structured questions and fuzzy file search", () => {
+test("PUI manages structured questions", () => {
   assert.deepEqual(stack.upstream.askUserQuestion, {
     npm: "@juicesharp/rpiv-ask-user-question",
     version: "2.16.0",
     repository: "https://github.com/juicesharp/rpiv-mono/tree/main/packages/rpiv-ask-user-question",
   });
-  assert.deepEqual(stack.upstream.fuzzyFileFinder, {
-    npm: "pi-fff",
-    version: "0.1.14",
-    repository: "https://github.com/ShpetimA/pi-fff",
-  });
   for (const script of ["install.ps1", "install.sh", "doctor.ps1", "doctor.sh"]) {
     const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
-    for (const packageName of ["rpiv-ask-user-question", "pi-fff"]) {
-      assert.match(content, new RegExp(packageName), `${script}: ${packageName}`);
-    }
+    assert.match(content, /rpiv-ask-user-question/, script);
     assert.doesNotMatch(content, /pi-permission-system/, `${script}: removed package`);
   }
   assert.equal(Object.hasOwn(stack.upstream, "permissionSystem"), false);
@@ -154,11 +147,6 @@ test("PUI manages compact structured-question guidance", () => {
     assert.match(content, /set-owned-fields/, `${script}: exact guidance reconciliation`);
     assert.match(content, /resolve-config-path[\s\S]{0,500}?(?:exit 1|\{[^}]*exit 1)/, `${script}: resolution failure aborts with a message`);
   }
-  for (const script of ["install.sh", "update.sh"]) {
-    const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
-    assert.match(content, /remove-array-items[\s\S]{0,120}?\|\| \{[^}]*exit 1/, `${script}: retired feature removal failure aborts with a message`);
-    assert.match(content, /merge-object "\$PI_FFF_FEATURES"[\s\S]{0,80}?\|\| \{[^}]*exit 1/, `${script}: fff merge failure aborts with a message`);
-  }
   for (const script of ["doctor.ps1", "doctor.sh"]) {
     assert.match(fs.readFileSync(path.join(repoRoot, script), "utf8"), /ask-user-question guidance/i, `${script}: guidance check`);
   }
@@ -171,29 +159,14 @@ test("PUI manages compact structured-question guidance", () => {
   }
 });
 
-test("PUI configures pi-fff feature state without custom agent tools", () => {
-  assert.deepEqual(stack.fff.enabledFeatures, [
-    "autocomplete",
-    "builtInReadEnhancement",
-    "builtInGrepEnhancement",
-  ]);
-  assert.deepEqual(stack.fff.retiredFeatures, ["agentTools"]);
-  assert.equal(stack.fff.enabledFeatures.includes("agentTools"), false);
-  assert.equal(stack.fff.enabledFeatures.includes("statusUI"), false);
-  assert.equal(stack.configPaths.piFffFeatures, "~/.pi/agent/extensions/pi-fff.json");
-  for (const script of ["install.ps1", "install.sh", "update.ps1", "update.sh"]) {
+test("PUI retires pi-fff without managing its settings or requiring it in diagnostics", () => {
+  assert.equal("fuzzyFileFinder" in stack.upstream, false);
+  assert.equal("fff" in stack, false);
+  assert.equal("piFffFeatures" in stack.configPaths, false);
+  for (const script of ["install.ps1", "install.sh", "update.ps1", "update.sh", "doctor.ps1", "doctor.sh"]) {
     const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
-    assert.match(content, /piFffFeatures/, `${script}: piFffFeatures config path`);
-    assert.match(content, /fff\.enabledFeatures/, `${script}: fff.enabledFeatures reference`);
-    assert.match(content, /fff\.retiredFeatures/, `${script}: fff.retiredFeatures reference`);
-    assert.match(content, /merge-object/, `${script}: merge-object call`);
-    assert.match(content, /remove-array-items/, `${script}: retired feature removal`);
-    assert.match(content, /startup notices/, `${script}: startup notices message`);
-  }
-  for (const script of ["doctor.ps1", "doctor.sh"]) {
-    const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
-    assert.match(content, /piFffFeatures/, `${script}: piFffFeatures config path`);
-    assert.match(content, /fff feature state/, `${script}: fff feature state check`);
+    assert.doesNotMatch(content, /pi-fff|piFffFeatures|PI_FFF_FEATURES|fff[.]/, script);
+    if (!script.startsWith("doctor")) assert.match(content, /retiredPiPackages/, script);
   }
 });
 
@@ -209,7 +182,7 @@ test("managed packages are exact and lifecycle scripts do not roll them forward"
   }
 });
 
-test("PUI configures pi-goal for unlimited turns with native behavior", () => {
+test("PUI configures pi-goal for unlimited turns with review", () => {
   assert.equal(stack.configPaths.piGoal, "~/.pi/agent/pi-goal.json");
   for (const script of ["install.ps1", "install.sh", "update.ps1", "update.sh"]) {
     const content = fs.readFileSync(path.join(repoRoot, script), "utf8");
@@ -224,7 +197,7 @@ test("PUI configures pi-goal for unlimited turns with native behavior", () => {
     assert.match(content, /piGoal/, `${script}: piGoal config path`);
     assert.match(content, /verify-owned-fields[^\n]*continuationLimits/);
     assert.doesNotMatch(content, /pi-goal status patch/);
-    assert.match(content, /pi-goal native behavior/, `${script}: legacy cleanup verification`);
+    assert.match(content, /pi-goal completion review/, `${script}: review verification`);
   }
 });
 
@@ -243,7 +216,7 @@ test("PUI manages background tasks, runtime isolation, idle activity, and PTY te
   });
   assert.deepEqual(stack.backgroundTasksPromptPatch, {
     schemaVersion: 1,
-    revision: 5,
+    revision: 8,
     packagePath: "node_modules/@99percentpeople/pi-background-tasks",
     bundle: "index.min.js",
     backupSuffix: ".pui-original",

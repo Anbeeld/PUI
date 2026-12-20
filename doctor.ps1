@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
   PUI diagnostics for native Windows. Reports facts; does not mutate by default.
@@ -102,10 +102,10 @@ $puiModelPolicy = Expand-Path $Stack.configPaths.puiModelPolicy
 try {
   $piList = & pi list 2>&1
   $piListStr = $piList -join "`n"
-  foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) {
+  foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-background-tasks")) {
     Status "package: $p" $(if ($piListStr -match $p) { "PASS" } else { "FAIL" }) ""
   }
-} catch { foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-fff","pi-background-tasks")) { Status "package: $p" "NOT CHECKED" "" } }
+} catch { foreach ($p in @("pi-subagents","pi-web-access","pi-goal","pi-accounts","pi-usage","rpiv-ask-user-question","pi-background-tasks")) { Status "package: $p" "NOT CHECKED" "" } }
 
 $askUserConfig = [string](& node $Lib "resolve-config-path" ([string]$Stack.configPaths.askUserQuestion) ([string]$Stack.askUserQuestion.configRelativePath) 2>&1 | Select-Object -Last 1)
 $askUserConfig = $askUserConfig.Trim()
@@ -119,17 +119,7 @@ try {
 } finally { Remove-Item $askGuidanceFile -Force -ErrorAction SilentlyContinue }
 Status "ask-user-question guidance" $(if ($askGuidanceExit -eq 0) { "PASS" } else { "FAIL" }) $(if ($askGuidanceExit -eq 0) { $askUserConfig } else { "missing or mismatched: $askUserConfig" })
 
-# pi-fff feature state
-$piFffFeatures = Expand-Path $Stack.configPaths.piFffFeatures
-if (Test-Path $piFffFeatures) {
-  $fff = Get-Content $piFffFeatures -Raw | ConvertFrom-Json
-  $allPresent = ($Stack.fff.enabledFeatures | Where-Object { $fff.enabledFeatures -notcontains $_ }).Count -eq 0
-  $retiredPresent = ($Stack.fff.retiredFeatures | Where-Object { $fff.enabledFeatures -contains $_ }).Count -gt 0
-  $allPresent = $allPresent -and -not $retiredPresent
-  Status "fff feature state" $(if ($allPresent) { "PASS" } else { "WARN" }) $(if ($allPresent) { "startup notices and custom agent tools disabled" } else { "incomplete" })
-} else { Status "fff feature state" "WARN" "missing" }
-
-# pi-goal continuation limits and legacy patch cleanup
+# pi-goal continuation limits and completion review
 $piGoalSettings = Expand-Path $Stack.configPaths.piGoal
 $limitsFile = [System.IO.Path]::GetTempFileName()
 try {
@@ -141,16 +131,26 @@ try {
 
 $goalPatchScript = Join-Path $ScriptDir "lib\pui-goal-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-try { & node $goalPatchScript verify 2>&1 | Out-Null; $goalPatchExit = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
-Status "pi-goal native behavior" $(if ($goalPatchExit -eq 0) { "PASS" } else { "FAIL" }) $(if ($goalPatchExit -eq 0) { "no legacy patch detected" } else { "legacy patch remains or package verification failed" })
+try {
+  & node $goalPatchScript verify-review 2>&1 | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    Status "pi-goal completion review" "FAIL" "review patch missing or modified"
+  } else {
+    $reviewPolicy = & node $goalPatchScript review-policy $piGoalSettings 2>$null
+    if ($LASTEXITCODE -eq 0) { Status "pi-goal completion review" "PASS" "$reviewPolicy for new goals" }
+    else { Status "pi-goal completion review" "FAIL" "invalid review settings" }
+  }
+} finally { $ErrorActionPreference = $prev }
 
 # default tool set
 if (Test-Path $piSettings) {
+  $pkgs = @(& node (Join-Path $ScriptDir "lib\pui-release.js") effective $ScriptDir piPackages)
+  if ($LASTEXITCODE -ne 0) { exit 1 }
   $st = Get-Content $piSettings -Raw | ConvertFrom-Json
   $dt = $st.defaultTools
   $missing = $Stack.defaultTools | Where-Object { $dt -notcontains $_ }
   Status "default tool set" $(if ($missing.Count -eq 0) { "PASS" } else { "WARN" }) "missing: $($missing -join ', ')"
-  foreach ($spec in @($Stack.piPackages)) { Status "managed pin: $spec" $(if (@($st.packages) -contains $spec) { "PASS" } else { "FAIL" }) "" }
+  foreach ($spec in $pkgs) { Status "managed pin: $spec" $(if (@($st.packages) -contains $spec) { "PASS" } else { "FAIL" }) "" }
 } else { Status "default tool set" "WARN" "settings.json missing" }
 
 # web routing
@@ -174,6 +174,10 @@ $backgroundPatch = Join-Path $ScriptDir "lib\pui-background-tasks-patch.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $backgroundPatch verify 2>&1 | Out-Null; $backgroundPatchExit = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
 Status "pi-background-tasks patch" $(if ($backgroundPatchExit -eq 0) { "PASS" } else { "FAIL" }) $(if ($backgroundPatchExit -eq 0) { "compact guidance; isolated state; idle activity; PTY kill guard" } else { "missing or drifted" })
+$webAccessPatch = Join-Path $ScriptDir "lib\pui-web-access-patch.js"
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { & node $webAccessPatch verify 2>&1 | Out-Null; $webAccessPatchExit = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
+Status "pi-web-access patch" $(if ($webAccessPatchExit -eq 0) { "PASS" } else { "FAIL" }) $(if ($webAccessPatchExit -eq 0) { "provider search limits" } else { "missing or drifted" })
 $nativeCheck = Join-Path $ScriptDir "lib\pui-native-check.js"
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $nativeCheck verify (Join-Path $piAgentDir "npm") 2>&1 | Out-Null; $nativeExit = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }

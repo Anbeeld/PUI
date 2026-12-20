@@ -12,6 +12,31 @@ const codeOnly = (content) => content.split(/\r?\n/).filter((line) => !/^\s*#/.t
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const unixEntryPoints = ["install.sh", "update.sh", "uninstall.sh", "doctor.sh"];
 
+test("install and update preserve UTF-8 detection in Windows PowerShell 5.1", () => {
+  for (const script of ["install.ps1", "update.ps1"]) {
+    assert.ok(read(script).startsWith("\uFEFF"), script + " requires a UTF-8 BOM for Windows PowerShell 5.1");
+  }
+});
+
+test("lifecycle scripts consume effective pins so legacy compatibility pins stay retired", () => {
+  for (const entry of ["install", "update", "doctor", "uninstall"]) {
+    const ps = codeOnly(read(entry + ".ps1"));
+    const sh = codeOnly(read(entry + ".sh"));
+    assert.match(ps, /\$pkgs = @\(& node \(Join-Path \$ScriptDir "lib\\pui-release\.js"\) effective \$ScriptDir piPackages\)\s+if \(\$LASTEXITCODE -ne 0\)/, entry);
+    assert.doesNotMatch(ps, /\$Stack\.piPackages/i, entry);
+    if (entry === "uninstall") {
+      assert.match(ps, /\$managedPackages = \$pkgs \+ @\(\$Stack\.retiredPiPackages\)/);
+      assert.match(sh, /effective_stack="\$\(node "\$SCRIPT_DIR\/lib\/pui-release\.js" effective "\$SCRIPT_DIR"\)" \|\| exit 1/);
+      assert.match(sh, /JSON\.parse\(process\.argv\[1\]\)[^]*?"\$effective_stack" "\$settings_file"/);
+    } else {
+      assert.match(ps, /foreach \(\$spec in \$pkgs\)/, entry);
+      assert.match(sh, /managed_packages="\$\(node "\$SCRIPT_DIR\/lib\/pui-release\.js" effective "\$SCRIPT_DIR" piPackages\)" \|\| exit 1/, entry);
+      assert.match(sh, /for spec in \$managed_packages; do/, entry);
+      assert.doesNotMatch(sh, /s\.piPackages/, entry);
+    }
+  }
+});
+
 test("install, update and doctor use the effective web config on both platforms", () => {
   for (const entry of ["install", "update", "doctor"]) {
     assert.match(read(entry + ".ps1"), /\$piWebAccess = .*resolve-web-config-path.*configPaths\.piWebAccess.*configPaths\.piAgentDir/);
@@ -138,12 +163,12 @@ test("PowerShell retirement handles mixed package strings and object registratio
   }
   const script = read("update.ps1");
   const start = script.indexOf("$installedPackages = @()");
-  const end = script.indexOf("foreach ($spec in @($Stack.piPackages))", start);
+  const end = script.indexOf("foreach ($spec in $pkgs)", start);
   assert.ok(start > 0 && end > start);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-retire-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const custom = { source: "npm:example", extensions: ["./extension.ts"] };
-  const packages = [custom, "npm:pi-mcp-adapter@7.0.1", "npm:other", "npm:@sting8k/pi-vcc"];
+  const packages = [custom, "npm:pi-fff@0.1.14", "npm:pi-mcp-adapter@7.0.1", "npm:other", "npm:@sting8k/pi-vcc"];
   fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ packages }));
   const probe = [
     '$ErrorActionPreference = "Stop"',
@@ -158,7 +183,7 @@ test("PowerShell retirement handles mixed package strings and object registratio
   });
   assert.equal(result.status, 0, result.error?.message || result.stderr);
   assert.deepEqual(fs.readFileSync(path.join(dir, "calls.txt"), "utf8").trim().split(/\r?\n/), [
-    "remove npm:@sting8k/pi-vcc", "remove npm:pi-mcp-adapter",
+    "remove npm:@sting8k/pi-vcc", "remove npm:pi-mcp-adapter", "remove npm:pi-fff",
   ]);
 });
 
@@ -980,20 +1005,22 @@ test("goal drift blocks activation and the retired adapter patch is absent", () 
     for (const phase of ["install", "update", "doctor", "uninstall"]) {
       const s = codeOnly(read(phase + "." + ext));
       assert.doesNotMatch(s, /pui-mcp-adapter-patch|mcpFooterStatus|disableProxyTool/);
-      const op = phase === "doctor" ? "verify" : "remove";
+      const op = phase === "doctor" ? "verify-review" : phase === "uninstall" ? "remove" : "apply-review";
       const offset = s.indexOf("pui-goal-patch.js");
       assert.ok(offset > 0, phase + " goal");
       const invocation = s.slice(offset, offset + 850);
       assert.match(invocation, new RegExp(`(?:pui-goal-patch[.]js"[)]?|[$]goalPatchScript) ${op}\\b`));
-      assert.doesNotMatch(invocation, /(?:pui-goal-patch[.]js"|[$]goalPatchScript) apply/);
+      assert.doesNotMatch(invocation, /(?:pui-goal-patch[.]js"|[$]goalPatchScript) apply(?:\s|$)/);
       if (phase === "install" || phase === "update") {
-        assert.match(invocation, /verify/);
+        assert.match(invocation, /verify-review/);
         assert.match(invocation, /exit 1/);
       }
-      if (op === "verify") assert.match(invocation, /FAIL/);
+      if (phase === "doctor") {
+        assert.match(invocation, /"pi-goal completion review" "FAIL" "review patch missing or modified"/);
+      }
     }
     const update = read("update." + ext);
-    for (const point of ["config-migration", "goal-patch", "background-tasks-patch", "subagents-patch"]) {
+    for (const point of ["config-migration", "goal-patch", "background-tasks-patch", "web-access-patch", "subagents-patch"]) {
       assert.ok(update.includes((ext === "sh" ? "pui_fail " : 'Assert-NoInjectedFailure "') + point));
     }
     assert.ok(update.indexOf("snapshot-packages") > 0 && update.indexOf("snapshot-packages") < update.indexOf("npm install -g"));
@@ -1001,6 +1028,23 @@ test("goal drift blocks activation and the retired adapter patch is absent", () 
     assert.match(read("uninstall." + ext), /remove-server/);
   }
 });
+test("web search uninstall preserves drift but propagates restoration failures", () => {
+  const windows = process.platform === "win32";
+  const bash = windows ? path.join(process.env.ProgramFiles, "Git", "bin", "bash.exe") : "bash";
+  const shell = read("uninstall.sh").match(/^if node .*pui-web-access-patch\.js" remove[^\n]*\n[\s\S]*?^fi$/m)[0];
+  const ps = codeOnly(read("uninstall.ps1")).match(/^\$webAccessPatch = [\s\S]*?(?=^\$subagentsPatch = )/m)[0];
+  assert.match(ps, /\$webAccessRemoveExit -eq 2/);
+  for (const status of [0, 2, 1]) {
+    const runs = [spawnSync(bash, ["-c", `node() { return ${status}; }\n${shell}`], { encoding: "utf8" })];
+    if (windows) runs.push(spawnSync("powershell.exe", ["-NoProfile", "-Command",
+      `$ScriptDir = $PWD.Path; function node { $global:LASTEXITCODE = ${status} }\n${ps}`], { encoding: "utf8" }));
+    for (const run of runs) {
+      assert.equal(run.status, status === 1 ? 1 : 0, run.stderr);
+      assert.equal(run.stdout.includes("preserving"), status === 2);
+    }
+  }
+});
+
 test("full uninstall only requests configured packages and propagates Pi and npm failures", () => {
   const shell = read("uninstall.sh");
   const ps = read("uninstall.ps1");
@@ -1150,25 +1194,42 @@ test("lifecycle parity: snapshot cleanup, retire output, goal-patch stderr, gate
   );
   assert.match(updatePs, /Remove-Item -LiteralPath \$packageSnapshot -Recurse -Force -ErrorAction SilentlyContinue/, "update.ps1: ignore cleanup errors when removing packageSnapshot");
   const goalBlock = updatePs.slice(updatePs.indexOf("$goalPatchScript ="), updatePs.indexOf('Assert-NoInjectedFailure "goal-patch"'));
-  assert.doesNotMatch(goalBlock, /remove 2>&1 \| Out-Null/, "update.ps1: preserve stderr on pui-goal-patch.js remove");
-  assert.doesNotMatch(goalBlock, /throw "pi-goal legacy cleanup failed"/, "update.ps1: report goal patch failure with Write-Host + exit 1 instead of throw");
-  assert.match(goalBlock, /Write-Host[\s\S]*pi-goal legacy cleanup[\s\S]*-ForegroundColor Red[\s\S]*exit 1/, "update.ps1: clean goal patch failure reporting");
+  assert.doesNotMatch(goalBlock, /apply-review 2>&1 \| Out-Null/, "update.ps1: preserve stderr on pui-goal-patch.js apply-review");
+  assert.doesNotMatch(goalBlock, /throw "pi-goal review installation failed"/, "update.ps1: report goal patch failure with Write-Host + exit 1 instead of throw");
+  assert.match(goalBlock, /Write-Host[\s\S]*pi-goal review installation[\s\S]*-ForegroundColor Red[\s\S]*exit 1/, "update.ps1: clean goal patch failure reporting");
 
   const installPs = read("install.ps1");
   const retireIdx = installPs.indexOf("FAILED to retire:");
   assert.ok(retireIdx > 0);
   assert.match(installPs.slice(retireIdx - 220, retireIdx + 80), /\$remove\.out/, "install.ps1: print $remove.out when pi remove fails");
   assert.match(installPs, /preflight-mcp[\s\S]{0,160}Write-Gate G2 "preservation" \$false; exit 1/, "install.ps1: emit G2 FAIL on preflight-mcp failure");
-  assert.match(installPs, /goalPatchExit -ne 0[\s\S]{0,160}Write-Gate G4 "packages" \$false; exit 1/, "install.ps1: emit G4 FAIL on legacy goal cleanup failure");
+  assert.match(installPs, /goalPatchExit -ne 0[\s\S]{0,160}Write-Gate G4 "packages" \$false; exit 1/, "install.ps1: emit G4 FAIL on goal review installation failure");
   assert.match(installPs, /pi-goal verification failed[\s\S]{0,80}Write-Gate G4 "packages" \$false; exit 1/, "install.ps1: emit G4 FAIL on goal-patch verify failure");
   assert.match(installPs, /apply-mcp[\s\S]{0,160}Write-Gate G7 "mcp \(config\)" \$false; exit 1/, "install.ps1: emit G7 FAIL on apply-mcp failure");
 
   const installSh = read("install.sh");
   assert.match(installSh, /preflight-mcp[\s\S]{0,120}gate G2 "preservation" 0; exit 1/, "install.sh: emit G2 FAIL on preflight-mcp failure");
-  assert.match(installSh, /pui-goal-patch\.js" remove[\s\S]{0,120}gate G4 "packages" 0; exit 1/, "install.sh: emit G4 FAIL on legacy goal cleanup failure");
-  assert.match(installSh, /pui-goal-patch\.js" verify[\s\S]{0,120}gate G4 "packages" 0; exit 1/, "install.sh: emit G4 FAIL on goal-patch verify failure");
+  assert.match(installSh, /pui-goal-patch\.js" apply-review[\s\S]{0,120}gate G4 "packages" 0; exit 1/, "install.sh: emit G4 FAIL on goal review installation failure");
+  assert.match(installSh, /pui-goal-patch\.js" verify-review[\s\S]{0,120}gate G4 "packages" 0; exit 1/, "install.sh: emit G4 FAIL on goal-patch verify failure");
   assert.match(installSh, /apply-mcp[\s\S]{0,120}gate G7 "mcp \(config\)" 0; exit 1/, "install.sh: emit G7 FAIL on apply-mcp failure");
 
   const doctorPs = read("doctor.ps1");
   assert.match(doctorPs, /Status "pi-goal continuation limits"[^\n]*matches stack\.json/, "doctor.ps1: PASS message matches doctor.sh");
+});
+
+test("web search patch is managed on both platforms with rollback before activation", () => {
+  for (const ext of ["ps1", "sh"]) {
+    for (const [phase, action] of [["install", "apply"], ["doctor", "verify"], ["uninstall", "remove"]]) {
+      const script = codeOnly(read(phase + "." + ext));
+      assert.ok(script.includes("pui-web-access-patch.js"));
+      assert.match(script, new RegExp('(pui-web-access-patch.js"|[$]webAccessPatch) ' + action));
+    }
+    const update = codeOnly(read("update." + ext));
+    assert.ok(update.includes("pui-web-access-patch.js"));
+    const snapshot = update.search(/(?:WEB_ACCESS_PATCH"|\$webAccessPatch) snapshot/);
+    assert.ok(snapshot > 0 && snapshot < update.indexOf("snapshot-packages"));
+    assert.match(update, /(?:WEB_ACCESS_PATCH"|\$webAccessPatch) restore-snapshot/);
+    assert.match(update, /(?:WEB_ACCESS_PATCH"|\$webAccessPatch) apply/);
+    assert.ok(update.search(/(?:WEB_ACCESS_PATCH"|\$webAccessPatch) spawn-guard/) > update.indexOf("target-validation"));
+  }
 });

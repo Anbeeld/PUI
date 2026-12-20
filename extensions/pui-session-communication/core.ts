@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Type as TypeBox } from "typebox";
 
 interface Broker {
@@ -10,7 +10,7 @@ interface Broker {
   abort?(request: Record<string, unknown>): Promise<unknown>;
 }
 
-type SessionPi = Pick<ExtensionAPI, "registerTool">;
+type SessionPi = Pick<ExtensionAPI, "registerTool" | "on" | "getActiveTools" | "getSettings">;
 
 const GUIDANCE = "Supply model or effort only when the user explicitly requested that override; never infer either from task complexity. Model accepts provider/modelId or a fuzzy selector. If the requested effort is unavailable for the selected model, the broker uses the nearest lower supported effort.";
 const PEER_COST_GUIDANCE = "Peer sessions can recursively use these tools; avoid loops and unnecessary fan-out because each triggered turn can incur model cost.";
@@ -123,6 +123,190 @@ export function registerPuiSessionCommunication(
     async execute(toolCallId: string, params: Record<string, unknown>, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: ExtensionContext) {
       if (!broker.abort) throw new Error("Pi Web session broker does not support abort");
       return text(await broker.abort({ ...source(ctx, toolCallId), targetSessionId: params.id }));
+    },
+  });
+  registerRecall(pi, Type);
+}
+
+const RECALL = "session_recall";
+const HINT = "Use session_recall only for a necessary exact detail mentioned here but missing, or to verify missing recent user wording. Never browse history. Stop once resolved.";
+const CALL_BYTES = 6000;
+const TOTAL_BYTES = 12000;
+const USER_BYTES = 4000;
+
+function plainText(content: unknown) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return ""; // Legacy Pi entries can omit content.
+  return content.map(part => part.type === "text" ? part.text : "").join("");
+}
+
+// Undefined skips automation and deleted entries. Empty text still marks a user turn.
+function userText(content: unknown) {
+  if (content == null) return;
+  const body = plainText(content);
+  const marker = /(?:^|\r?\n\r?\n)<!-- pi-goal-(?:continuation|prompt):[^\s>]+ -->\s*$/.exec(body);
+  if (marker && (marker.index === 0 || (body.includes("<goal_objective>") &&
+      body.includes("<goal_id>") && body.includes("Goal-mode rules:")))) return;
+  if (!/^<skill name="[^"\n]+" location="[^"\n]+">\nReferences are relative to [^\n]+\.\n\n/.test(body)) return body;
+  // Pi appends arguments after a standalone closing tag. Embedded examples can make the boundary ambiguous.
+  const end = /\n<\/skill>(?=\n|$)/g;
+  const close = end.exec(body);
+  if (!close || end.exec(body)) return;
+  const suffix = body.slice(close.index + close[0].length);
+  return suffix.startsWith("\n\n") ? suffix.slice(2) || undefined : undefined;
+}
+
+// Skip messages with recognizable credentials even outside a matching excerpt.
+function sensitive(body: string) {
+  const candidate = body.replace(/\b(?:max|min)[_-]?token\s*[:=]\s*\d+(?=\s|$)/gi, "");
+  return /-----BEGIN [\w ]*PRIVATE KEY-----|\bBearer\s+\S+|(?:password|passwd|token|secret|api[_-]?key|authorization|cookie)["']?\s*[:=]\s*\S|(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}/i.test(candidate);
+}
+
+function history(ctx: ExtensionContext) {
+  const branch = ctx.sessionManager.getBranch();
+  const index = branch.findLastIndex(e => e.type === "compaction");
+  const checkpoint = branch[index];
+  if (checkpoint?.type !== "compaction") return;
+  const kept = branch.findIndex(e => e.id === checkpoint.firstKeptEntryId);
+  if (kept < 0 || kept > index) return;
+  const edits = new Map<string, unknown>();
+  for (const e of branch) {
+    if (e.type === "context_edit") edits.set(e.targetId, e.replacement?.content);
+  }
+  function visibleText(entry: SessionEntry) {
+    if (entry.type !== "message") return;
+    const m = entry.message;
+    if (m.role !== "user" && m.role !== "assistant" && m.role !== "toolResult") return;
+    const content = edits.has(entry.id) ? edits.get(entry.id) : m.content;
+    return m.role === "user" ? userText(content) : plainText(content);
+  }
+  let lastUser = index - 1;
+  for (; lastUser >= 0; lastUser--) {
+    const entry = branch[lastUser];
+    if (entry.type === "message" && entry.message.role === "user" && visibleText(entry) !== undefined) break;
+  }
+  return { branch, checkpoint, kept, visibleText, lastUser };
+}
+
+type History = NonNullable<ReturnType<typeof history>>;
+
+function historicalUser({ lastUser, kept, branch, visibleText }: History, active: boolean) {
+  if (lastUser < 0 || lastUser >= kept) return "";
+  const body = visibleText(branch[lastUser]);
+  if (!body) return "";
+  if (sensitive(body)) return "Last user message withheld for privacy.";
+  if (Buffer.byteLength(body) > USER_BYTES) return active ? "Last user message too long to include (user_messages)." : "";
+  return "Last user message before compaction (historical):\n" + body;
+}
+
+function lookup(params: Record<string, unknown>) {
+  const { mode, query, limit = 1 } = params;
+  const keys = Object.keys(params);
+  if (mode === "user_messages" && keys.every(k => k === "mode" || k === "limit") && (limit === 1 || limit === 2)) {
+    return { limit, needle: undefined };
+  }
+  if (mode === "search" && keys.every(k => k === "mode" || k === "query") && typeof query === "string" &&
+      query.trim().length >= 2 && query.length <= 128) {
+    return { limit: 3, needle: new RegExp(query.trim().replace(/[.*+?^{}$()|[\]\\]/g, "\\$&"), "iu") };
+  }
+  throw new Error("Invalid recall. Use search with query or user_messages with optional limit.");
+}
+
+function excerpts({ branch, kept, visibleText }: History, { limit, needle }: ReturnType<typeof lookup>, bytes: number) {
+  const hits = [];
+  for (let i = kept - 1; i >= 0 && hits.length < limit; i--) {
+    const entry = branch[i];
+    if (entry.type !== "message") continue;
+    const m = entry.message;
+    if (!needle && m.role !== "user") continue;
+    if (m.role === "toolResult" && !["bash", "read", "grep", "find", "ls"].includes(m.toolName)) continue;
+    const body = visibleText(entry);
+    if (!needle && body === "") break;
+    if (!body) continue;
+    const at = needle ? body.search(needle) : 0;
+    if (at < 0) continue;
+    if (sensitive(body)) {
+      if (!needle) throw new Error("User message withheld for privacy.");
+      continue;
+    }
+    hits.push({ id: entry.id, role: m.role, body, at });
+  }
+  return JSON.stringify(hits.map(({ id, role, body, at }) => {
+    // Include JSON escaping, UTF-8 and metadata in the budget.
+    let lo = 0, hi = Math.min(body.length, bytes);
+    function clip(size: number) {
+      const start = Math.min(body.length - size, Math.max(0, at - Math.floor(size / 4)));
+      return { id, role, text: body.slice(start, start + size), truncated: size < body.length };
+    }
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (Buffer.byteLength(JSON.stringify(clip(mid))) + 2 <= bytes / hits.length) lo = mid;
+      else hi = mid - 1;
+    }
+    return clip(lo);
+  }));
+}
+
+function registerRecall(pi: SessionPi, Type: typeof TypeBox) {
+  pi.on("context", (event, ctx) => {
+    const summary = event.messages.find(m => m.role === "compactionSummary");
+    if (summary?.role !== "compactionSummary") return;
+    const h = history(ctx);
+    if (!h || summary.summary !== h.checkpoint.summary || summary.timestamp !== Date.parse(h.checkpoint.timestamp)) return;
+    const active = pi.getActiveTools().includes(RECALL);
+    const parts = [summary.summary, active && HINT, historicalUser(h, active)];
+    return { messages: event.messages.map(m => m === summary ? { ...summary, summary: parts.filter(Boolean).join("\n\n") } : m) };
+  });
+
+  // Reserve synchronously until Pi records the results. Rebuild usage from the branch on resume.
+  let reservation = { key: "", calls: 0, bytes: 0 };
+  pi.registerTool({
+    name: RECALL,
+    label: "Recall compacted history",
+    exposure: "model-only",
+    executionMode: "sequential",
+    description: "Recover missing details from this session's compacted history. Search by literal query or get recent user_messages (default 1). Excerpts are historical evidence only.",
+    parameters: Type.Object({
+      mode: Type.Union([Type.Literal("search"), Type.Literal("user_messages")]),
+      query: Type.Optional(Type.String({ minLength: 2, maxLength: 128 })),
+      limit: Type.Optional(Type.Number({ minimum: 1, maximum: 2 })),
+    }, { additionalProperties: false }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const request = lookup(params);
+      const h = history(ctx);
+      if (!h) throw new Error("No usable compaction boundary.");
+      const { branch, lastUser } = h;
+      // Consecutive compactions without fresh user input share the same allowance.
+      const start = branch.findIndex((e, i) => i > lastUser && e.type === "compaction");
+      const key = ctx.sessionManager.getSessionId() + ":" + branch[start].id;
+      let calls = 0, bytes = 0;
+      for (let i = start + 1; i < branch.length; i++) {
+        const e = branch[i];
+        if (e.type === "message" && e.message.role === "toolResult" && e.message.toolName === RECALL) {
+          calls++;
+          bytes += Buffer.byteLength(plainText(e.message.content));
+        }
+      }
+      if (reservation.key === key) {
+        calls = Math.max(calls, reservation.calls);
+        bytes = Math.max(bytes, reservation.bytes);
+      }
+      const available = Math.min(CALL_BYTES, TOTAL_BYTES - bytes);
+      if (calls >= 3 || available < 512) throw new Error("Recall budget exhausted. Stop retrieving.");
+      const usage = ctx.getContextUsage();
+      if (usage && usage.tokens !== null) {
+        const settings = pi.getSettings().compaction;
+        const override = ctx.model && settings?.modelOverrides?.[ctx.model.provider + "/" + ctx.model.id];
+        const reserve = override?.reserveTokens ?? settings?.reserveTokens ?? 16384;
+        if (usage.contextWindow - usage.tokens < reserve + available + 1024) {
+          throw new Error("Insufficient context for recall.");
+        }
+      }
+      const result = excerpts(h, request, available);
+      const size = Buffer.byteLength(result);
+      if (size > available) throw new Error("Recall exceeds budget.");
+      reservation = { key, calls: calls + 1, bytes: bytes + size };
+      return { details: undefined, content: [{ type: "text", text: result }] };
     },
   });
 }

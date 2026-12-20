@@ -1,15 +1,27 @@
 # Changelog
 
+## v1.4.1
+
+- By default, the same model [reviews proposed goal completion](docs/patches.md#goal-completion-review) in the current session before the final report. Review and repairs count against the goal budget. The optional final report can incur a separate charge.
+- If review pauses, check `/goal`, resolve the issue and use `/goal resume`. Increase an exhausted budget first. When offered in the original interactive session, `/goal finish-unreviewed` lets you confirm completion despite the outstanding issue.
+- To skip review for new goals, set `completionReview.enabled` to `false` in `~/.pi/agent/pi-goal.json` and run `/reload`. Existing goals keep their review setting.
+- Refresh provider catalogs from the [Pi Web model picker](docs/patches.md#pi-web-model-picker-refresh) without closing the menu or losing your filter.
+- Retired `pi-fff` and restored Pi’s file tools with concise search guidance. Approve the [normal Pi Web update](docs/patches.md#native-mcp-upgrade) from the published v1.4.0 release to remove FFF automatically and keep its settings. The v1.4.0 updater still checks npm for `pi-fff@0.1.14`.
+- Windows Pi sessions default Python I/O to UTF-8 unless `PYTHONIOENCODING` or `PYTHONUTF8` is set.
+- `bg_kill` now reports missing tasks and failed termination attempts as tool errors.
+- In Pi Web, use **■ Stop all background tasks** beside the task counts to request a graceful stop for every running task in the current session. Other sessions keep running.
+- Pi Web no longer shows “to expand” beside background task counts. The terminal shortcut still works.
+- Each loaded `pi-web-access` module runs one search at a time per provider across batches. Quota errors trigger a 10-second cooldown. Gemini’s API and browser share a queue but have separate cooldowns, so browser fallback can still run when enabled.
+- When compaction drops the last user message, Pi Web includes its text verbatim in the model’s summary up to 4,000 UTF-8 bytes, or a pointer for longer messages. [`session_recall`](docs/patches.md#compaction-recall) retrieves limited excerpts from compacted history. Both respect edits and deletions and avoid substituting older text for an image-only message.
+- Doctor now verifies the goal review and web search patches and reports the review setting for new goals.
+- If restoring a background task or web access patch would mix package versions or delete a newly installed entry point, PUI skips that restore and retains the snapshot for recovery.
+
 ## v1.4.0
 
 - Pi Web now waits for MCP preparation before starting, editing or resuming a goal. This reduces mid-session tool changes that can invalidate the prompt cache.
-
 - Updated `load_skill` guidance to batch needed references and reuse loaded content across tools. Fresh file reads remain available for editing and verification.
-
 - Pi Web shows the objective alongside `/goal` or `/goal edit` for recognized starts and edits. Resumes show only `/goal resume`. Automatic continuations from older sessions stay out of user bubbles. Stored messages and model prompts are unchanged.
-
 - Pi Web and the CLI now discover `.claude/skills`, `.github/skills`, `.gemini/skills` and `.codex/skills` in trusted Git repositories. [Personal directories for these tools](README.md#skill-discovery) stay opt-in through Pi settings.
-
 - Matched web routing to the active configuration file. Research respects `toolActivation: "none"` for deferred web tools. Model policy filters late MCP declarations.
 - Restored Pi’s file-tool guidance and clarified question previews and concurrent background work. Model switches now remove the fallback `read` instruction when access is denied. Subagent prompts identify their tools as defaults before policy filtering.
 - Install, update, uninstall and doctor reject a `PI_CODING_AGENT_DIR` outside the default profile to prevent managing the wrong MCP configuration. Rollback preserves unrelated MCP edits made while waiting for idle.

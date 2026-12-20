@@ -19,6 +19,7 @@ reject_preflight() {
 }
 trap reject_preflight EXIT
 LIB="$SCRIPT_DIR/lib/pui-config.js"
+managed_packages="$(node "$SCRIPT_DIR/lib/pui-release.js" effective "$SCRIPT_DIR" piPackages)" || exit 1
 STACK="$SCRIPT_DIR/stack.json"
 STACK_READER="$SCRIPT_DIR/lib/pui-stack.js"
 expand_path() { echo "${1/#\~/$HOME}"; }
@@ -93,7 +94,6 @@ PI_AGENT_DIR="$(expand_path "$(jget configPaths.piAgentDir)")"
 MCP_NATIVE="$(expand_path "$(jget configPaths.mcpNative)")"
 MCP_SHARED="$(expand_path "$(jget configPaths.mcpShared)")"
 PI_SETTINGS="$(expand_path "$(jget configPaths.piSettings)")"
-PI_FFF_FEATURES="$(expand_path "$(jget configPaths.piFffFeatures)")"
 PI_GOAL="$(expand_path "$(jget configPaths.piGoal)")"
 PUI_SUBAGENTS_CONFIG="$(expand_path "$(jget configPaths.puiSubagents)")"
 PUI_REASONING_SUMMARIES="$(expand_path "$(jget configPaths.puiReasoningSummaries)")"
@@ -211,6 +211,14 @@ if ! node "$REASONING_PATCH" snapshot "$REASONING_SNAPSHOT" "$SCRIPT_DIR" "$REAS
   echo "  could not snapshot Responses reasoning-summary artifacts; update aborted" >&2
   exit 1
 fi
+WEB_ACCESS_PATCH="$SCRIPT_DIR/lib/pui-web-access-patch.js"
+WEB_ACCESS_SNAPSHOT="$(mktemp -d "${TMPDIR:-/tmp}/pui-web-access.XXXXXX")"
+WEB_ACCESS_PATCH_COMMITTED=0
+if ! node "$WEB_ACCESS_PATCH" snapshot "$WEB_ACCESS_SNAPSHOT" >/dev/null 2>&1; then
+  rm -rf -- "$WEB_ACCESS_SNAPSHOT" "$BACKGROUND_SNAPSHOT" "$SUBAGENTS_SNAPSHOT" "$REASONING_SNAPSHOT" "$SKILL_LOADER_SNAPSHOT" "$SESSION_TITLE_SNAPSHOT" "$SESSION_COMMUNICATION_SNAPSHOT" "$SESSION_COMMUNICATION_PATCH_SNAPSHOT" "$MODEL_CATALOG_SNAPSHOT" "$MODEL_POLICY_SNAPSHOT"
+  echo "  could not snapshot pi-web-access compatibility artifacts; update aborted" >&2
+  exit 1
+fi
 restore_background_patch_on_exit() {
   status="${1:-$?}"
   trap - EXIT
@@ -224,6 +232,16 @@ restore_background_patch_on_exit() {
     fi
   fi
   if [ "$snapshot_resolved" -eq 1 ]; then rm -rf -- "$BACKGROUND_SNAPSHOT"; fi
+  snapshot_resolved=0
+  if [ "$WEB_ACCESS_PATCH_COMMITTED" -eq 0 ]; then
+    if node "$WEB_ACCESS_PATCH" restore-snapshot "$WEB_ACCESS_SNAPSHOT" >/dev/null 2>&1; then
+      snapshot_resolved=1
+    else
+      echo "  FAILED to restore pi-web-access compatibility artifacts; recovery snapshot retained at $WEB_ACCESS_SNAPSHOT" >&2
+      status=1
+    fi
+  fi
+  if [ "$snapshot_resolved" -eq 1 ]; then rm -rf -- "$WEB_ACCESS_SNAPSHOT"; fi
   subagents_resolved=0
   if [ "$SUBAGENTS_PATCH_COMMITTED" -eq 0 ]; then
     if node "$SUBAGENTS_PATCH" restore-snapshot "$SUBAGENTS_SNAPSHOT" >/dev/null 2>&1; then
@@ -354,7 +372,7 @@ finish_update_on_exit() {
   trap - EXIT
   if [ "$PACKAGES_MUTATED" -eq 0 ]; then
     # No package mutation yet. Replaying snapshots could interrupt live sessions.
-    for snapshot in "$PACKAGE_SNAPSHOT" "$BACKGROUND_SNAPSHOT" "$SUBAGENTS_SNAPSHOT" "$REASONING_SNAPSHOT" "$SKILL_LOADER_SNAPSHOT" "$SESSION_TITLE_SNAPSHOT" "$SESSION_COMMUNICATION_SNAPSHOT" "$MODEL_CATALOG_SNAPSHOT" "$MODEL_POLICY_SNAPSHOT" "$SESSION_COMMUNICATION_PATCH_SNAPSHOT"; do
+    for snapshot in "$WEB_ACCESS_SNAPSHOT" "$PACKAGE_SNAPSHOT" "$BACKGROUND_SNAPSHOT" "$SUBAGENTS_SNAPSHOT" "$REASONING_SNAPSHOT" "$SKILL_LOADER_SNAPSHOT" "$SESSION_TITLE_SNAPSHOT" "$SESSION_COMMUNICATION_SNAPSHOT" "$MODEL_CATALOG_SNAPSHOT" "$MODEL_POLICY_SNAPSHOT" "$SESSION_COMMUNICATION_PATCH_SNAPSHOT"; do
       if [ -n "$snapshot" ]; then rm -rf -- "$snapshot"; fi
     done
     if [ "$DEFERRED_IDLE" -eq 1 ]; then exit 75; fi
@@ -390,7 +408,7 @@ back_up_config() {
     BACKUP_FILES+=("$BK")
   fi
 }
-for f in "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" "$PI_FFF_FEATURES" "$PI_GOAL" "$PUI_SUBAGENTS_CONFIG" "$PUI_REASONING_SUMMARIES" "$PUI_SESSION_TITLES" "$PUI_MODEL_POLICY_CONFIG"; do
+for f in "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" "$PI_GOAL" "$PUI_SUBAGENTS_CONFIG" "$PUI_REASONING_SUMMARIES" "$PUI_SESSION_TITLES" "$PUI_MODEL_POLICY_CONFIG"; do
   back_up_config "$f"
 done
 node "$LIB" preflight-mcp "$MCP_NATIVE" "$MCP_SHARED" "$PI_SETTINGS" >/dev/null || exit 1
@@ -597,13 +615,14 @@ fi
 package_installed() {
   node -e 'const fs=require("fs");const f=process.argv[1],spec=process.argv[2];if(!fs.existsSync(f))process.exit(1);const s=JSON.parse(fs.readFileSync(f,"utf8"));const p=Array.isArray(s.packages)?s.packages:[];process.exit(p.some(x=>typeof x==="string"&&(x===spec||x.startsWith(spec+"@")))?0:1)' "$PI_SETTINGS" "$1"
 }
-for spec in $(node -e 'const s=require(process.argv[1]);for(const p of s.retiredPiPackages||[])console.log(p)' "$STACK"); do
+retired_packages="$(node -e 'const s=require(process.argv[1]);for(const p of s.retiredPiPackages||[])console.log(p)' "$STACK")" || exit 1
+for spec in $retired_packages; do
   if package_installed "$spec"; then
     echo "  retiring $spec..."
     if ! run_pi_bounded remove "$spec"; then echo "  failed to retire $spec" >&2; exit 1; fi
   fi
 done
-for spec in $(node -e 'const s=require(process.argv[1]);for(const p of s.piPackages)console.log(p)' "$STACK"); do
+for spec in $managed_packages; do
   echo "  reconciling managed extension $spec..."
   if ! run_pi_bounded --quiet-success install "$spec"; then echo "  failed to install $spec" >&2; exit 1; fi
   echo "    reconciled managed extension $spec"
@@ -627,19 +646,11 @@ SUBAGENT_DEFAULT_MAPPINGS="$(node -e 'const s=require(process.argv[1]);process.s
 node "$LIB" reconcile-model-mappings "$PUI_SUBAGENTS_CONFIG" "$SUBAGENT_DEFAULT_MAPPINGS" >/dev/null || { echo "  subagent model mapping reconciliation failed" >&2; exit 1; }
 echo "  subagent fuzzy model mappings reconciled: $PUI_SUBAGENTS_CONFIG"
 
-# Reconcile pi-fff feature state: suppress startup notices while keeping
-# PUI's fuzzy features active, and remove retired custom agent tools.
-FFF_CFG="$(node -e 'const s=require(process.argv[1]);process.stdout.write(JSON.stringify({enabledFeatures:s.fff.enabledFeatures}))' "$STACK")"
-node "$LIB" merge-object "$PI_FFF_FEATURES" "$FFF_CFG" >/dev/null || { echo "  pi-fff feature state reconciliation failed" >&2; exit 1; }
-FFF_RETIRED="$(node -e 'const s=require(process.argv[1]);process.stdout.write(JSON.stringify(s.fff.retiredFeatures||[]))' "$STACK")"
-node "$LIB" remove-array-items "$PI_FFF_FEATURES" enabledFeatures "$FFF_RETIRED" >/dev/null || { echo "  pi-fff retired feature removal failed" >&2; exit 1; }
-echo "  pi-fff feature state reconciled (startup notices disabled; custom agent tools disabled)"
-
-# Apply stack-owned continuation limits and retire any owned legacy pi-goal patch.
+# Apply stack-owned continuation limits and migrate verified legacy ownership to goal review.
 GOAL_CFG="$(jget goal)"
 node "$LIB" merge-object "$PI_GOAL" "$GOAL_CFG" >/dev/null || { echo "  pi-goal settings reconciliation failed" >&2; exit 1; }
-node "$SCRIPT_DIR/lib/pui-goal-patch.js" remove >/dev/null || { echo "  pi-goal legacy cleanup failed" >&2; exit 1; }
-node "$SCRIPT_DIR/lib/pui-goal-patch.js" verify >/dev/null || { echo "  pi-goal verification failed" >&2; exit 1; }
+node "$SCRIPT_DIR/lib/pui-goal-patch.js" apply-review >/dev/null || { echo "  pi-goal review installation failed" >&2; exit 1; }
+node "$SCRIPT_DIR/lib/pui-goal-patch.js" verify-review >/dev/null || { echo "  pi-goal verification failed" >&2; exit 1; }
 pui_fail goal-patch
 
 # Verify the node-pty native binding for @99percentpeople/pi-background-tasks.
@@ -653,6 +664,12 @@ if ! node "$BACKGROUND_PATCH" apply >/dev/null 2>&1; then
 fi
 pui_fail background-tasks-patch
 echo "  pi-background-tasks guidance, runtime isolation, idle activity, and PTY kill guard applied"
+if ! node "$WEB_ACCESS_PATCH" apply >/dev/null 2>&1; then
+  echo "  pi-web-access compatibility patch could not be applied (version or bundle drift); update aborted." >&2
+  exit 1
+fi
+pui_fail web-access-patch
+echo "  pi-web-access provider search limits applied"
 if ! node "$SUBAGENTS_PATCH" apply >/dev/null 2>&1; then
   echo "  pi-subagents policy patch could not be applied (version or metadata drift); update aborted." >&2
   exit 1
@@ -818,6 +835,27 @@ else
   done
   [ -f "$BACKGROUND_GUARD_READY" ] || { echo "  background prompt rollback guard did not become ready" >&2; exit 1; }
   BACKGROUND_PATCH_COMMITTED=1
+fi
+set +e
+node "$WEB_ACCESS_PATCH" spawn-guard "$WEB_ACCESS_SNAPSHOT" "$PUI_VERSION" >/dev/null
+WEB_ACCESS_GUARD_EXIT=$?
+set -e
+if [ "$WEB_ACCESS_GUARD_EXIT" -eq 75 ] || [ "$WEB_ACCESS_GUARD_EXIT" -eq 76 ]; then
+  # A direct staged apply has no outer validation; a checkpoint route already
+  # has one transaction-level guard retaining the original snapshot.
+  WEB_ACCESS_PATCH_COMMITTED=1
+  rm -rf -- "$WEB_ACCESS_SNAPSHOT"
+elif [ "$WEB_ACCESS_GUARD_EXIT" -ne 0 ]; then
+  echo "  could not start the outer-transaction web search rollback guard" >&2
+  exit 1
+else
+  WEB_ACCESS_GUARD_READY="$WEB_ACCESS_SNAPSHOT/guard-ready"
+  for _ in $(seq 1 50); do
+    [ -f "$WEB_ACCESS_GUARD_READY" ] && break
+    sleep 0.1
+  done
+  [ -f "$WEB_ACCESS_GUARD_READY" ] || { echo "  web search rollback guard did not become ready" >&2; exit 1; }
+  WEB_ACCESS_PATCH_COMMITTED=1
 fi
 set +e
 node "$SUBAGENTS_PATCH" spawn-guard "$SUBAGENTS_SNAPSHOT" "$PUI_VERSION" >/dev/null

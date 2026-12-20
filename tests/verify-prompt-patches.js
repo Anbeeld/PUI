@@ -559,7 +559,7 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
   assert.equal(fs.existsSync(path.join(packageDir, config.manifest)), false, "subagent ownership manifest remains");
 }
 
-function assertGoalArtifact(goal) {
+function assertGoalArtifact(goal, root) {
   const read = () => fs.readdirSync(goal, { recursive: true }).sort().map(name => {
     const file = path.join(goal, name);
     return [name, fs.statSync(file).isDirectory() ? null : fs.readFileSync(file)];
@@ -584,6 +584,13 @@ function assertGoalArtifact(goal) {
   assert.equal(goalPatch.verify(goal).ok, true);
   assert.equal(goalPatch.remove(goal).action, "absent");
   assert.deepEqual(read(), originals, "Goal cleanup must leave every native dist file unchanged");
+  const applied = goalPatch.applyReview(goal);
+  assert.equal(applied.action, "applied", applied.reason);
+  assert.equal(goalPatch.verifyReview(goal).ok, true);
+  assert.equal(goalPatch.applyReview(goal).action, "unchanged");
+  require("./verify-goal-review.js")(root);
+  assert.equal(goalPatch.remove(goal).action, "restored");
+  assert.deepEqual(read(), originals, "Goal review uninstall must restore every native dist file");
 }
 
 async function assertBackgroundTasksArtifact(packageDir, runtimeRoot) {
@@ -621,14 +628,14 @@ const registrations = () => {
   }, { get(target, property) { return property in target ? target[property] : () => {}; } });
   const spawnProcess = () => {
     const child = new EventEmitter();
-    child.pid = 12345;
+    child.pid = 0;
     child.stdout = new EventEmitter();
     child.stderr = new EventEmitter();
     child.stdin = { end() {}, write() {} };
     queueMicrotask(() => child.emit("spawn"));
     return child;
   };
-  loaded.default(api, { spawnProcess });
+  loaded.default(api, { spawnProcess, killWindowsProcessTree() { throw new Error("mock signal failure"); } });
   return { tools, handlers };
 };
 const first = registrations(), second = registrations();
@@ -644,10 +651,24 @@ for (const { handlers } of [first, second]) {
 }
 const context = { cwd: process.cwd(), isProjectTrusted: () => true, hasUI: false, ui: { getToolsExpanded: () => false, setWidget() {}, notify() {} } };
 const signal = new AbortController().signal;
+for (const [instance, id] of [[first, "one"], [second, "two"]]) {
+  const sessionManager = { getSessionId: () => id, getBranch: () => [] };
+  for (const start of instance.handlers.get("session_start")) await start({}, { ...context, sessionManager });
+}
 await first.tools.get("bg_start").execute("pui-start", { name: "isolated-a", command: "echo ok" }, signal, () => {}, context);
 const firstStatus = await first.tools.get("bg_status").execute("pui-status-a", {}, signal, () => {}, context);
 const secondStatus = await second.tools.get("bg_status").execute("pui-status-b", {}, signal, () => {}, context);
-if (firstStatus.details.tasks.length !== 1 || secondStatus.details.tasks.length !== 0) throw new Error("background-task runtime state crossed factory instances");`,
+if (firstStatus.details.tasks.length !== 1 || secondStatus.details.tasks.length !== 0) throw new Error("background-task runtime state crossed factory instances");
+const activities = globalThis[Symbol.for("pui.background-tasks.activity.v1")];
+const empty = await activities.get("two").stopAll();
+const batch = await activities.get("one").stopAll();
+if (empty.requested !== 0 || batch.requested !== 1 || batch.failed !== 1 || batch.stopped || batch.stillRunning ||
+    !activities.get("one")() || activities.get("two")()) throw new Error("session stop-all failed to isolate tasks or report signal failure");
+const kill = id => first.tools.get("bg_kill").execute("pui-kill-" + id, { id }, signal, () => {}, context);
+const failed = await kill("isolated-a");
+if (failed.isError !== true || failed.details.status !== "running" || !failed.content[0].text.includes("Failed to send SIGTERM")) throw new Error("bg_kill did not report failed signal and current status");
+const missing = await kill("missing-task");
+if (missing.isError !== true || !missing.content[0].text.includes("Task not found")) throw new Error("bg_kill did not report missing task");`,
   ], { cwd: piRoot, encoding: "utf8", windowsHide: true });
   assert.equal(runtimeCheck.status, 0, runtimeCheck.stderr || runtimeCheck.stdout);
 
@@ -678,12 +699,14 @@ async function assertNativeMcp(root) {
   assert.equal(getMcpToolExposure(config, "browser_evaluate"), "deferred");
 }
 
-function installArtifacts(root) {
+function installArtifacts(root, goalOnly) {
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ private: true }) + "\n", "utf8");
   const specs = [
     `${stack.upstream.goal.npm}@${stack.upstream.goal.version}`,
-    `${stack.upstream.subagents.npm}@${stack.upstream.subagents.version}`,
-    `${stack.upstream.backgroundTasks.npm}@${stack.upstream.backgroundTasks.version}`,
+    ...goalOnly ? [] : [
+      `${stack.upstream.subagents.npm}@${stack.upstream.subagents.version}`,
+      `${stack.upstream.backgroundTasks.npm}@${stack.upstream.backgroundTasks.version}`,
+    ],
     `${stack.upstream.agentRuntime.npm}@${stack.upstream.agentRuntime.version}`,
   ];
   const args = [
@@ -713,11 +736,13 @@ function installArtifacts(root) {
 async function main() {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-prompt-patches-artifact-"));
   try {
-    installArtifacts(temp);
+    const goalOnly = process.argv.includes("--goal-only");
+    installArtifacts(temp, goalOnly);
+    const goal = path.join(temp, "node_modules", stack.upstream.goal.npm, "dist");
+    assertGoalArtifact(goal, temp);
+    if (goalOnly) return;
     assertSubagentsArtifact(packageDir(temp, stack.subagentsPromptPatch.packagePath), temp);
     await assertBackgroundTasksArtifact(packageDir(temp, stack.backgroundTasksPromptPatch.packagePath), temp);
-    const goal = path.join(temp, "node_modules", stack.upstream.goal.npm, "dist");
-    assertGoalArtifact(goal);
     await assertNativeMcp(temp);
     console.log("Published native goal, legacy cleanup no-op and native Pi MCP checks passed");
     console.log(`Published ${stack.upstream.subagents.npm}@${stack.upstream.subagents.version} and ${stack.upstream.backgroundTasks.npm}@${stack.upstream.backgroundTasks.version} prompt patch artifacts passed`);

@@ -342,7 +342,7 @@ async function main() {
 
     const webManifest = JSON.parse(fs.readFileSync(path.join(piWebRoot, patch.MANIFEST), "utf8"));
     const standaloneManifest = JSON.parse(fs.readFileSync(path.join(piAgentRoot, patch.MANIFEST), "utf8"));
-    assert.equal(Object.keys(webManifest.files).length, 15);
+    assert.equal(Object.keys(webManifest.files).length, 16);
     assert.equal(Object.keys(standaloneManifest.files).length, 5);
     const webAgent = path.resolve(path.dirname(manifestTarget(piWebRoot, webManifest, "web-export-module")), "../../..");
     for (const [root, mode] of [[webAgent, "web"], [piAgentRoot, "sdk"], [piAgentRoot, "cli"]]) {
@@ -352,6 +352,23 @@ async function main() {
     }
     const clientBundle = manifestTarget(piWebRoot, webManifest, "web-client-page");
     const clientText = fs.readFileSync(clientBundle, "utf8");
+    assert.match(clientText, /Stop all background tasks/);
+    assert.match(clientText, /pui_stop_background_tasks/);
+    const route = fs.readFileSync(manifestTarget(piWebRoot, webManifest, "web-agent-route"), "utf8");
+    const postSource = route.slice(route.indexOf("async function l(a,{params:b})"), route.indexOf("async function m(a,", route.indexOf("pui_stop_background_tasks")));
+    let live;
+    const context = {
+      e: { NextResponse: { json: (body, init) => init?.status ?? body.data } },
+      g: { hH: id => id === "this-session" ? live : undefined },
+    };
+    context[Symbol.for("pui.background-tasks.activity.v1")] = new Map([
+      ["this-session", Object.assign(() => true, { stopAll: async () => "stopped" })],
+    ]);
+    const post = vm.runInNewContext(postSource + ";l", context);
+    const stop = () => post({ json: async () => ({ type: "pui_stop_background_tasks" }) }, { params: { id: "this-session" } });
+    assert.equal(await stop(), 409, "a stale stop must not resume a saved session");
+    live = { sessionId: "this-session", isAlive: () => true };
+    assert.equal(await stop(), "stopped");
     verifyGoalBubbles(path.join(goalPrefix, "node_modules", stack.upstream.goal.npm), piWebRoot, webManifest, clientText);
     assert.match(clientText, /"subagent-notification"!==[A-Za-z_$][\w$]*\.customType/, "subagent notifications are not collapsed by default");
     verifyDisplay(clientText);

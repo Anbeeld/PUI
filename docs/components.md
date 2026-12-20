@@ -12,17 +12,18 @@ PUI-managed configuration, build overrides, and patch ownership are documented i
 | Repository skills | `@earendil-works/pi-coding-agent` | Native Pi `skills` settings and [project discovery](patches.md#repository-skills) | The CLI and Pi Web share the discovery rules used by `load_skill`. |
 | GUI | `@agegr/pi-web` | Pi Web build | Loopback `127.0.0.1:30141`; `--no-open` for autostart |
 | Subagents | `@gotgenes/pi-subagents` | Pi package entry + PUI-owned source patch + user mapping config | Parallel-only default delegation with background `Worker`, local read-only `Explore`, and external read-only `Research`; children can ask the parent for direction and send progress updates when available; each child receives one scoped deliverable with named ownership, exclusions, and a stopping condition and never chooses or decides, while main completes named non-overlapping work before waiting or at least two children run concurrently; tools and readable inputs are checked before a new assignment, sole-critical-path work stays in main, repeated equivalent Worker scans stop when evidence suffices, and stopped, provider-errored, empty, missing-field, or missing-coverage results remain incomplete with partial output preserved; turn-limit wrap-ups classify as incomplete; built-in children retain authority/project instructions without duplicate parent metadata or skills; fail-closed routing, bounded capacity, completion delivery, model mapping, and reasoning inheritance |
-| Web search and fetch | `pi-web-access` | [Effective `web-search.json`](patches.md#web-access) | Anonymous Exa, DuckDuckGo fallback, direct HTTP fetch |
+| Web search and fetch | `pi-web-access` | [Effective `web-search.json`](patches.md#web-access) | Per-provider search queues, anonymous Exa, DuckDuckGo fallback, direct HTTP fetch |
 | Browser automation | Pi built-in MCP and `@playwright/mcp` | `~/.pi/agent/mcp.json` | Startup connection, isolated headless Chrome, six direct tools and deferred access to other Playwright tools. See [migration requirements](patches.md#native-mcp-upgrade). |
-| Goal completion | `@narumitw/pi-goal` | `~/.pi/agent/pi-goal.json` | Session-scoped `/goal` mode with unlimited automatic turns (`automaticTurns=null`), a three-turn no-progress limit, and native pi-goal parsing, status and completion reports |
+| Goal completion | `@narumitw/pi-goal` | `~/.pi/agent/pi-goal.json` | Session-scoped `/goal` mode with unlimited automatic turns (`automaticTurns=null`), a three-turn no-progress limit, [same-session completion review](patches.md#goal-completion-review) and optional native reports |
 | Account switching | `@narumitw/pi-accounts` | Extension-owned account state | Named subscription OAuth accounts across supported providers |
 | Provider usage | `@narumitw/pi-usage` | Pi package entry | `/usage` and `/fast` for current-provider limits and Codex Fast mode |
 | Structured questions | `@juicesharp/rpiv-ask-user-question` | `~/.config/rpiv-ask-user-question/config.json` | Typed choices, free-form answers, and compact PUI-managed model guidance |
-| Fuzzy file navigation | `pi-fff` | Extension-owned feature state | Fuzzy references, path resolution, and indexed content search; startup notices and custom agent tools suppressed via PUI-managed feature config |
-| Background tasks | `@99percentpeople/pi-background-tasks` | Pi package entry + PUI-owned compatibility patch + native dependency | `bg_*` pipe and PTY tasks with compact guidance, per-session activity for Pi Web's idle gate, single-shot PTY teardown, and verified/rebuildable `node-pty` |
+| File navigation | Pi built-in tools | Skill loader | Scoped content searches, glob discovery and targeted reads |
+| Background tasks | `@99percentpeople/pi-background-tasks` | Pi package entry + PUI-owned compatibility patch + native dependency | `bg_*` pipe and PTY tasks with compact guidance, per-session activity for Pi Web's idle gate, structured termination failures, single-shot PTY teardown, and verified/rebuildable `node-pty` |
 | Reasoning-summary modes | PUI-owned `pui-reasoning-summary` extension | `~/.config/pui/reasoning-summaries.json` | Per-model Responses request modes with provider-qualified precedence; new configurations leave upstream defaults intact and updates preserve existing overrides |
 | Automatic session titles | PUI-owned `pui-session-title` extension | `~/.config/pui/session-titles.json` | Concurrent first-prompt naming through ordered exact-or-fuzzy model selectors with active-model fallback |
 | Session communication | PUI-owned `pui-session-communication` extension + Pi Web server patch and sidecar | Pi Web runtime only | `session_list`, `session_get`, `session_send`, `session_start`, and `session_abort`; sending or starting requires an explicit current-user request; attributed peer input, background starts, stopped-session resume, and caller-owned abort |
+| [Compaction recall](patches.md#compaction-recall) | Same `pui-session-communication` extension | Pi Web runtime only | Preserves the latest user text when it fits and offers bounded local `session_recall` on the active branch |
 | Model catalog | PUI-owned `pui-model-catalog` extension | Pi model registry | `model_list` groups authenticated models by provider and reports exact IDs, context limits, capabilities, costs, and reasoning efforts; optional fuzzy filtering resolves user-supplied names |
 | Model policy | PUI-owned `pui-model-policy` extension | Optional `~/.config/pui/model-policy.json` | Missing configuration is unrestricted; provider-grouped exact-model tool `allow` or `deny` rules control prompt visibility and execution |
 | PUI update identity | PUI-owned `pui-update` extension | `~/.pi/agent/extensions/pui-update/manifest.json` | Inert unless invoked; no polling or daemon |
@@ -54,8 +55,11 @@ PUI/
 |   |-- pui-updater.js         shared transaction and rollback worker
 |   |-- pui-update-extension.js installed identity ownership helper
 |   |-- pui-web-integration.js exact Pi Web bridge patch helper
-|   |-- pui-background-tasks-patch.js compact model-guidance patch and restore helper
-|   |-- pui-goal-patch.js     legacy goal source cleanup and rollback inventory
+|   |-- pui-background-tasks-patch.js task guidance, isolation and termination reporting
+|   |-- pui-package-patch.js shared package backup, ownership and restore logic
+|   |-- pui-web-access-patch.js per-provider search queues and quota cooldown
+|   |-- pui-goal-patch.js     goal patch ownership, legacy cleanup and rollback inventory
+|   |-- pui-goal-review-transform.js  completion review for the pinned goal package
 |   |-- pui-subagents-patch.js taxonomy/routing/capability/model/reasoning/completion policy helper
 |   |-- pui-pi-8782-backport.js temporary Pi #8782 Pi Web runtime patch and restore helper
 |   |-- pui-reasoning-summary-extension.js request-policy extension ownership helper

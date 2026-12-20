@@ -34,6 +34,7 @@ fi
 # Full removal invokes pi remove, which rewrites the agent settings.
 if [ "$FULL" -eq 1 ]; then
   settings_path="$(jget configPaths.piSettings)"
+  effective_stack="$(node "$SCRIPT_DIR/lib/pui-release.js" effective "$SCRIPT_DIR")" || exit 1
   settings_file="$(expand_path "$settings_path")"
   node "$LIB" assert-safe-mcp-backup "$settings_file" >/dev/null || exit 1
   node "$LIB" backup "$settings_file" >/dev/null || { echo "Pi settings backup failed" >&2; exit 1; }
@@ -163,12 +164,18 @@ if command -v npm >/dev/null 2>&1; then
 fi
 node "$SCRIPT_DIR/lib/pui-goal-patch.js" remove >/dev/null || {
   [ "$?" -eq 2 ] || { echo "  pi-goal restoration failed" >&2; exit 1; }
-  echo "  pi-goal legacy cleanup could not verify ownership, preserving files."
+  echo "  pi-goal patch could not verify ownership, preserving files."
 }
 if node "$SCRIPT_DIR/lib/pui-background-tasks-patch.js" remove >/dev/null 2>&1; then
   echo "  removed the PUI-owned pi-background-tasks compatibility patch when present"
 else
   echo "  pi-background-tasks compatibility patch differs from its PUI-owned shape; preserving."
+fi
+if node "$SCRIPT_DIR/lib/pui-web-access-patch.js" remove >/dev/null 2>&1; then
+  echo "  removed the PUI-owned pi-web-access compatibility patch when present"
+else
+  [ "$?" -eq 2 ] || { echo "  pi-web-access restoration failed" >&2; exit 1; }
+  echo "  pi-web-access compatibility patch differs from its PUI-owned shape; preserving."
 fi
 if node "$SCRIPT_DIR/lib/pui-subagents-patch.js" remove >/dev/null 2>&1; then
   echo "  removed the PUI-owned pi-subagents policy patch when present"
@@ -186,14 +193,14 @@ node "$SCRIPT_DIR/lib/pui-model-policy-extension.js" remove "$SCRIPT_DIR" >/dev/
 if [ "$FULL" -eq 1 ]; then
   echo "  --full: removing PUI-selected Pi packages..."
   configured="$(node -e '
-    const s = require(process.argv[1]), file = process.argv[2];
+    const s = JSON.parse(process.argv[1]), file = process.argv[2];
     const packages = require("node:fs").existsSync(file) ? require(file).packages || [] : [];
     for (const spec of new Set([...s.piPackages, ...(s.retiredPiPackages || [])])) {
       const name = spec.replace(/@\d+\.\d+\.\d+$/, "");
       // After migration, any adapter registration belongs to the user.
       if (name === "npm:pi-mcp-adapter") continue;
       if (packages.some(p => typeof p === "string" && (p === name || p.startsWith(name + "@")))) console.log(name);
-    }' "$STACK" "$settings_file")"
+    }' "$effective_stack" "$settings_file")"
   for spec in $configured; do
     echo "    pi remove $spec"
     pi remove "$spec" 2>&1 | sed 's/^/      /'

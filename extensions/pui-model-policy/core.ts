@@ -282,8 +282,7 @@ export function registerPuiModelPolicy(
     const deniedRules = new Set<string>();
     if (restrictTools) {
       const shared = new Set(promptGuidelines.map((rule) => rule.trim()));
-      // The skill loader restores this stock rule for pi-fff in prompt options
-      // only. Replayed turns can contain it even when getAllTools() does not.
+      // Older sessions can replay the stock read rule without registered metadata.
       if (denied("read")) deniedRules.add("Use read to examine files instead of cat or sed.");
       for (const tool of pi.getAllTools()) {
         const rules = denied(tool.name) ? deniedRules : shared;
