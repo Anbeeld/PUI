@@ -25,6 +25,8 @@ function Wait-IfInteractive {
   try { Write-Host ""; Read-Host -Prompt "Press Enter to close this window" | Out-Null } catch {}
 }
 
+. (Join-Path $ScriptDir "lib\pui-windows-runtime.ps1")
+$uninstallLock = Enter-PuiLifecycle uninstall
 try {
 
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
@@ -57,47 +59,9 @@ if ($Full) {
   if ($LASTEXITCODE -ne 0) { throw "Invalid Pi settings or packages list" }
 }
 
-# 1. remove Pi Web autostart created by PUI (Startup folder launcher). Compare
-# complete canonical content so drifted/user-modified files are preserved.
-$startupFolder = [Environment]::GetFolderPath("Startup")
-$launcherVbs = Join-Path $startupFolder "pui-piweb.vbs"
-$launcherBat = Join-Path $startupFolder "pui-piweb.bat"
-$piWebCmd = "$env:APPDATA\npm\pi-web.cmd"
-$vbsContent = @"
-Set WshShell = CreateObject("WScript.Shell")
-WshShell.Run "cmd /c set PI_WEB_SKIP_VERSION_CHECK=1&&""$piWebCmd"" --no-open", 0, False
-"@
-$batContent = "@echo off`r`nset PI_WEB_SKIP_VERSION_CHECK=1`r`n`"%APPDATA%\npm\pi-web.cmd`" --no-open`r`n"
-if (Test-Path $launcherVbs) {
-  if (([System.IO.File]::ReadAllText($launcherVbs) -ceq $vbsContent)) {
-    Write-Host "  removing canonical autostart launcher: $launcherVbs"
-    Remove-Item $launcherVbs -Force
-  } else {
-    Write-Host "  autostart launcher differs from the complete canonical shape; preserving (user-owned): $launcherVbs" -ForegroundColor Yellow
-  }
-}
-if (Test-Path $launcherBat) {
-  if (([System.IO.File]::ReadAllText($launcherBat) -ceq $batContent)) {
-    Write-Host "  removing canonical legacy autostart launcher: $launcherBat"
-    Remove-Item $launcherBat -Force
-  } else {
-    Write-Host "  legacy autostart launcher differs from the complete canonical shape; preserving (user-owned): $launcherBat" -ForegroundColor Yellow
-  }
-}
-if (-not (Test-Path $launcherVbs) -and -not (Test-Path $launcherBat)) { Write-Host "  no canonical autostart launcher found" }
-
-# Stop only processes launched from the globally installed Pi Web package. This
-# releases Windows' file locks before a full npm uninstall and matches the
-# LaunchAgent/systemd stop performed by the Unix uninstaller.
-$piWebProcesses = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-  $_.CommandLine -match '[\\/]node_modules[\\/]@agegr[\\/]pi-web[\\/]' -or
-  $_.CommandLine -match '[\\/]npm[\\/]pi-web\.cmd(?:"|\s)'
-}
-foreach ($process in $piWebProcesses) {
-  Write-Host "  stopping Pi Web process $($process.ProcessId)"
-  Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
-}
-if ($piWebProcesses) { Start-Sleep -Milliseconds 500 }
+# 1. remove owned Windows app files and registrations under the lifecycle lock.
+. (Join-Path $ScriptDir "lib\pui-app-mode.ps1")
+Remove-PuiAppMode -StopBackend
 
 # 2. PWA browser app — cannot be removed safely/specifically by a CLI script.
 Write-Host "  PWA browser app: remove manually from the browser's app/shortcut settings if installed." -ForegroundColor Yellow
@@ -235,4 +199,7 @@ Write-Host "  Preserved: unrelated MCP servers and pi-web-access settings." -For
 Write-Host "  Preserved: pi and pi-web (unless -Full)." -ForegroundColor Green
 
 Write-Host "`nPUI uninstall complete." -ForegroundColor Green
-} finally { Wait-IfInteractive }
+} finally {
+  Exit-PuiLifecycle $uninstallLock
+  Wait-IfInteractive
+}

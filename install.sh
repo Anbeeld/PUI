@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # PUI installer for native macOS and Linux.
 # Behaviorally equivalent to install.ps1. Uses lib/pui-config.js for JSON merges.
-# OS detection branches only for the autostart mechanism (LaunchAgent vs systemd).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,8 +18,28 @@ FAILURES=()
 SESSION_COMMUNICATION_PATCH_SNAPSHOT=""
 SESSION_COMMUNICATION_PATCH_COMMITTED=1
 
-for arg in "$@"; do
+APP_MODE=auto
+REINSTALL_APP=0
+MAC_APP_ID=""
+MAC_LOCK=""
+MAC_STOPPED=0
+MAC_STARTED=0
+MAC_DISABLED=no
+MAC_APP="$SCRIPT_DIR/lib/pui-mac-app-mode.js"
+
+while [ "$#" -gt 0 ]; do
+  arg="$1"
+  shift
   case "$arg" in
+    --app-mode)
+      [ "$#" -gt 0 ] || { echo "Missing app mode" >&2; exit 64; }
+      case "$1" in
+        Desktop|desktop) APP_MODE=Desktop ;;
+        Web|web) APP_MODE=Web ;;
+        *) echo "Expected --app-mode Desktop or Web" >&2; exit 64 ;;
+      esac
+      shift ;;
+    --reinstall-app) REINSTALL_APP=1 ;;
     --no-pwa) NO_PWA=1 ;;
     --no-browser) NO_BROWSER=1 ;;
     --keyless-route) KEYLESS_ROUTE=1 ;;
@@ -40,6 +59,13 @@ case "$OS_TYPE" in
   Linux)  OS_NAME="Linux";  OS_PRETTY="Linux $(cut -d= -f2 /etc/os-release 2>/dev/null | head -1 || echo unknown)" ;;
   *) echo "Unsupported OS: $OS_TYPE (PUI supports macOS and Linux on this path)"; exit 1 ;;
 esac
+
+if [ "$OS_NAME" != "macOS" ] && { [ "$APP_MODE" != auto ] || [ "$REINSTALL_APP" = 1 ]; }; then
+  echo "--app-mode and --reinstall-app require macOS" >&2; exit 64
+fi
+if [ "$REINSTALL_APP" = 1 ] && [ "$NO_PWA" = 1 ]; then
+  echo "--reinstall-app cannot be used with --no-pwa" >&2; exit 64
+fi
 
 # helpers
 expand_path() { echo "${1/#\~/$HOME}"; }
@@ -94,6 +120,7 @@ SERVICE_NAME="pui-piweb"
 
 piweb_autostart_running() {
   if [ "$OS_NAME" = "macOS" ]; then
+    if [ "$MAC_DISABLED" = yes ]; then piweb_running; return; fi
     launchctl print "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null | grep -q "state = running"
   else
     systemctl --user is-active --quiet "$SERVICE_NAME"
@@ -102,16 +129,71 @@ piweb_autostart_running() {
 
 stop_existing_piweb_autostart() {
   if [ "$OS_NAME" = "macOS" ]; then
-    local PLIST="$HOME/Library/LaunchAgents/${PLIST_LABEL}.plist"
-    if launchctl print "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1; then
-      launchctl unload "$PLIST" 2>/dev/null || { echo "  failed to stop LaunchAgent $PLIST_LABEL" >&2; return 1; }
-    fi
+    env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" stop-mac --idle
   else
     if systemctl --user is-active --quiet "$SERVICE_NAME"; then
       systemctl --user stop "$SERVICE_NAME" 2>/dev/null || { echo "  failed to stop $SERVICE_NAME" >&2; return 1; }
     fi
   fi
 }
+
+restore_session_communication_patch_on_exit() {
+  status=$?
+  trap - EXIT
+  if [ "$SESSION_COMMUNICATION_PATCH_COMMITTED" -eq 0 ] && [ -n "$SESSION_COMMUNICATION_PATCH_SNAPSHOT" ]; then
+    if node "$SCRIPT_DIR/lib/pui-session-communication-patch.js" restore-snapshot "$SESSION_COMMUNICATION_PATCH_SNAPSHOT" "$PIWEB_PKG_ROOT" >/dev/null 2>&1; then
+      rm -rf -- "$SESSION_COMMUNICATION_PATCH_SNAPSHOT"
+    else
+      echo "  FAILED to restore Pi Web session communication artifacts; recovery files retained at $SESSION_COMMUNICATION_PATCH_SNAPSHOT" >&2
+      status=1
+    fi
+  fi
+  if [ -n "$MAC_LOCK" ]; then
+    if [ "$MAC_STARTED" = 1 ]; then
+      env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" stop-mac --idle || status=1
+    fi
+    if [ -n "$MAC_APP_ID" ]; then node "$MAC_APP" undo "$MAC_APP_ID" || status=1; fi
+    if [ "$MAC_STOPPED" = 1 ]; then
+      env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" recover-mac || status=1
+    fi
+    node "$MAC_APP" unlock "$MAC_LOCK" "$$" || status=1
+  fi
+  exit "$status"
+}
+trap restore_session_communication_patch_on_exit EXIT
+
+open_mac_app() {
+  echo "  App mode: $APP_MODE"
+  [ "$NO_BROWSER" = 0 ] || return 0
+  if [ "$APP_MODE" = Desktop ]; then
+    open "$HOME/Applications/PUI.app"
+  else
+    open "$PIWEB_URL"
+    echo "Complete PWA installation via Safari 'Add to Dock' on the opened page."
+  fi
+}
+
+PLIST="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
+PIWEB_URL="$(jget piWeb.url)"
+MIN_NODE="$(jget minimumNode)"
+if [ "$REINSTALL_APP" = 1 ]; then
+  node_version_ok "$(node --version)" "$MIN_NODE" || { echo "Node >= $MIN_NODE required" >&2; exit 1; }
+  MAC_LOCK="$(node "$MAC_APP" lock install "$$" "$PPID")"
+  node "$SCRIPT_DIR/lib/pui-update-extension.js" verify "$SCRIPT_DIR" >/dev/null || { echo "--reinstall-app requires an installed PUI matching this release" >&2; exit 1; }
+  PIWEB_BIN="$(command -v pi-web)" || { echo "Missing Pi Web launcher" >&2; exit 1; }
+  PIWEB_PKG_ROOT="$(node -e 'const path=require("node:path"); console.log(path.dirname(path.dirname(require("node:fs").realpathSync(process.argv[1]))))' "$PIWEB_BIN")"
+  node "$SCRIPT_DIR/lib/pui-web-integration.js" verify "$SCRIPT_DIR" "$PIWEB_PKG_ROOT" >/dev/null
+  MAC_APP_ID="$(node "$MAC_APP" prepare reinstall "$APP_MODE")"
+  APP_MODE="$(node "$MAC_APP" apply "$MAC_APP_ID" "$PIWEB_BIN")"
+  if ! piweb_autostart_running && ! curl -sf --max-time 3 "$PIWEB_URL" >/dev/null; then MAC_STARTED=1; fi
+  env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" start-mac
+  node "$MAC_APP" commit "$MAC_APP_ID"
+  MAC_APP_ID=""
+  node "$MAC_APP" unlock "$MAC_LOCK" "$$"
+  MAC_LOCK=""
+  open_mac_app
+  exit 0
+fi
 
 PI_AGENT_DIR="$(expand_path "$(jget configPaths.piAgentDir)")"
 PI_SETTINGS="$(expand_path "$(jget configPaths.piSettings)")"
@@ -124,8 +206,6 @@ PUI_REASONING_SUMMARIES="$(expand_path "$(jget configPaths.puiReasoningSummaries
 PUI_SESSION_TITLES="$(expand_path "$(jget configPaths.puiSessionTitles)")"
 PUI_MODEL_POLICY_CONFIG="$(expand_path "$(jget configPaths.puiModelPolicy)")"
 ASK_USER_CONFIG="$(node_config resolve-config-path "$(jget configPaths.askUserQuestion)" "$(jget askUserQuestion.configRelativePath)")" || { echo "  ask-user-question config path resolution failed" >&2; exit 1; }
-MIN_NODE="$(jget minimumNode)"
-PIWEB_URL="$(jget piWeb.url)"
 
 # Pi Web's npm shim runs as ".../bin/pi-web" and Next.js retitles its child
 # process, so a package-path-only pattern misses the agent entirely. pgrep -f
@@ -176,6 +256,12 @@ gate G1 "prerequisites" "$G1"
 if [ "$G1" != "1" ]; then
   echo "  Install Node >= $MIN_NODE (https://nodejs.org/) and Git, then re-run." >&2
   exit 1
+fi
+
+if [ "$OS_NAME" = "macOS" ]; then
+  MAC_LOCK="$(node "$MAC_APP" lock install "$$" "$PPID")"
+  MAC_DISABLED="$(env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" mac-disabled)"
+  if [ "$NO_PWA" = 0 ]; then MAC_APP_ID="$(node "$MAC_APP" prepare install "$APP_MODE")"; fi
 fi
 
 # ---- Phase 2: preserve (G2) ----
@@ -255,11 +341,13 @@ if piweb_running; then
 fi
 # Stop the service manager before killing any leftover process so an
 # on-failure policy cannot restart Pi Web during global package mutation.
+if [ "$OS_NAME" = "macOS" ] && { piweb_running || piweb_autostart_running; }; then MAC_STOPPED=1; fi
 if ! stop_existing_piweb_autostart; then
+  MAC_STOPPED=0
   gate G3 "pi-web stop" 0
   exit 1
 fi
-if piweb_running; then
+if [ "$OS_NAME" = "Linux" ] && piweb_running; then
   stop_piweb_processes
 fi
 sleep 1
@@ -367,20 +455,6 @@ if ! node "$SCRIPT_DIR/lib/pui-session-communication-patch.js" snapshot "$SESSIO
   echo "  Pi Web session communication broker snapshot could not be created; install aborted" >&2
   exit 1
 fi
-restore_session_communication_patch_on_exit() {
-  status=$?
-  trap - EXIT
-  if [ "$SESSION_COMMUNICATION_PATCH_COMMITTED" -eq 0 ] && [ -n "$SESSION_COMMUNICATION_PATCH_SNAPSHOT" ]; then
-    if node "$SCRIPT_DIR/lib/pui-session-communication-patch.js" restore-snapshot "$SESSION_COMMUNICATION_PATCH_SNAPSHOT" "$PIWEB_PKG_ROOT" >/dev/null 2>&1; then
-      rm -rf -- "$SESSION_COMMUNICATION_PATCH_SNAPSHOT"
-    else
-      echo "  FAILED to restore Pi Web session communication artifacts; recovery snapshot retained at $SESSION_COMMUNICATION_PATCH_SNAPSHOT" >&2
-      status=1
-    fi
-  fi
-  exit "$status"
-}
-trap restore_session_communication_patch_on_exit EXIT
 if ! node "$SCRIPT_DIR/lib/pui-session-communication-patch.js" apply "$SCRIPT_DIR" "$PIWEB_PKG_ROOT" >/dev/null; then
   echo "  Pi Web session communication broker patch could not be applied; install aborted" >&2
   exit 1
@@ -555,41 +629,17 @@ if [ "$NO_PWA" -eq 0 ]; then
   else
     PIWEB_PATH="$(dirname "$PIWEB_BIN"):${PATH:-/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
     if [ "$OS_NAME" = "macOS" ]; then
-      # macOS: per-user LaunchAgent
-      PLIST="$HOME/Library/LaunchAgents/${PLIST_LABEL}.plist"
-      # Idempotent: the existing job was stopped before package mutation.
-      rm -f "$PLIST"
-      mkdir -p "$HOME/Library/LaunchAgents"
-      cat > "$PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$PLIST_LABEL</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$PIWEB_BIN</string>
-    <string>--no-open</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PI_WEB_SKIP_VERSION_CHECK</key><string>1</string>
-    <key>PATH</key><string>$PIWEB_PATH</string>
-  </dict>
-</dict>
-</plist>
-EOF
-      if ! launchctl load "$PLIST" 2>/dev/null; then
+      APP_MODE="$(node "$MAC_APP" apply "$MAC_APP_ID" "$PIWEB_BIN")"
+      MAC_STARTED=1
+      if [ "$MAC_DISABLED" = yes ]; then
+        env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" start-mac
+        echo "  Login startup remains disabled"
+      elif ! launchctl load "$PLIST" 2>/dev/null; then
         echo "  failed to load LaunchAgent $PLIST_LABEL" >&2
         G8=0
+      else
+        echo "  LaunchAgent $PLIST_LABEL registered (logon, loopback)"
       fi
-      echo "  LaunchAgent $PLIST_LABEL registered (logon, loopback)"
     else
       # Linux: per-user systemd user service
       SERVICE_DIR="$HOME/.config/systemd/user"
@@ -637,10 +687,11 @@ EOF
     done
     if [ "$HEALTHY" -eq 1 ]; then
       echo "  managed pi-web service is running and healthy at $PIWEB_URL"
-      if [ "$NO_BROWSER" -eq 0 ]; then
+      if [ "$OS_NAME" = "macOS" ]; then
+        env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" mac-health
+      elif [ "$NO_BROWSER" -eq 0 ]; then
         echo "  opening $PIWEB_URL for PWA onboarding..."
-        if [ "$OS_NAME" = "macOS" ]; then open "$PIWEB_URL" 2>/dev/null || true
-        else xdg-open "$PIWEB_URL" 2>/dev/null || true; fi
+        xdg-open "$PIWEB_URL" 2>/dev/null || true
       fi
     else
       echo "  managed pi-web service did not reach running state with HTTP 200 within 60s" >&2
@@ -653,7 +704,7 @@ EOF
     fi
   fi
   gate G8 "app route" "$G8"
-  if [ "$G8" -eq 1 ]; then
+  if [ "$G8" -eq 1 ] && [ "$APP_MODE" != Desktop ]; then
     echo
     echo "PWA status:"
     echo "  backend/autostart configured: VERIFIED"
@@ -702,15 +753,25 @@ echo
 echo "=== PUI install summary ==="
 for g in "${GATE_RESULTS[@]}"; do echo "  $g"; done
 if [ "${#FAILURES[@]}" -gt 0 ]; then echo "Failed gates: ${FAILURES[*]}"; exit 1; fi
+if [ -n "$MAC_LOCK" ]; then
+  if [ -n "$MAC_APP_ID" ]; then
+    node "$MAC_APP" commit "$MAC_APP_ID"
+    MAC_APP_ID=""
+  elif [ "$MAC_STOPPED" = 1 ]; then
+    env -u PUI_REQUIRE_INSTALLED_IDENTITY node "$SCRIPT_DIR/lib/pui-updater.js" start-mac
+  fi
+  node "$MAC_APP" unlock "$MAC_LOCK" "$$"
+  MAC_LOCK=""
+fi
+SESSION_COMMUNICATION_PATCH_COMMITTED=1
+rm -rf -- "$SESSION_COMMUNICATION_PATCH_SNAPSHOT"
 echo
 echo "PUI setup complete. Pi remains the runtime; the update extension and Pi Web integration stay installed, along with the skill-loader extension."
 if [ "$NO_PWA" -eq 0 ] && [ "$NO_BROWSER" -eq 0 ]; then
   if [ "$OS_NAME" = "macOS" ]; then
-    echo "Complete PWA installation via Safari 'Add to Dock' on the opened page."
+    open_mac_app
   else
     echo "Complete PWA installation via Chrome/Edge 'Install page as app' on the opened page."
   fi
 fi
-SESSION_COMMUNICATION_PATCH_COMMITTED=1
-rm -rf -- "$SESSION_COMMUNICATION_PATCH_SNAPSHOT"
 echo "Run ./doctor.sh anytime for diagnostics."

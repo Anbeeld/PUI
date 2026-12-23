@@ -17,8 +17,8 @@ const {
 test("the repository release pins every managed direct component", () => {
   const release = loadRelease(repoRoot);
   assert.deepEqual(validateRelease(release), []);
-  assert.equal(release.version, "1.4.1");
-  assert.equal(release.stack.reasoningSummaryPatch.revision, 26, "Pi Web must include the session stop control");
+  assert.equal(release.version, "1.5.0");
+  assert.equal(release.stack.reasoningSummaryPatch.revision, 27, "Pi must serialize shell and mutation batches");
   assert.equal(release.stack.backgroundTasksPromptPatch.revision, 8, "Background tasks must support session-local cancellation");
   assert.equal(release.stack.sessionCommunicationPatch.revision, 4, "Pi Web must prepare MCP for goal prompts");
   assert.deepEqual(release.stack.skillLoaderExtension, {
@@ -74,6 +74,48 @@ test("the repository release pins every managed direct component", () => {
   for (const spec of Object.values(release.managed)) {
     assert.match(spec, /@\d+\.\d+\.\d+$/);
     assert.doesNotMatch(spec, /@latest$/);
+  }
+});
+
+test("v1.5.0 requires an exact WebView2 SDK pin and a positive desktop revision", () => {
+  const release = loadRelease(repoRoot);
+  release.version = "1.5.0";
+  for (const [field, invalid] of [
+    ["revision", [undefined, 0, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1]],
+    ["sdkVersion", [undefined, "latest", "1.0.0", "1.0.1.2-beta", ["1.0.1.2"]]],
+    ["sdkSha256", [undefined, "a".repeat(63), "x".repeat(64), ["a".repeat(64)]]],
+  ]) {
+    for (const value of invalid) {
+      const changed = structuredClone(release);
+      changed.stack.desktop[field] = value;
+      assert.ok(validateRelease(changed).some(error => error.includes("desktop." + field)), field);
+    }
+  }
+  release.stack.desktop.revision++;
+  assert.deepEqual(validateRelease(release), []);
+  delete release.stack.desktop;
+  assert.match(validateRelease(release).join(), /desktop/);
+  release.version = "1.4.1";
+  assert.deepEqual(validateRelease(release), []);
+});
+
+test("Windows and Mac app sources are required only from v1.5.0 onward", () => {
+  const release = loadRelease(repoRoot);
+  release.repoRoot = path.join(repoRoot, "tests", "fixtures");
+  release.version = "1.5.0";
+  const missing = validateRelease(release);
+  release.version = "1.4.1";
+  const historical = validateRelease(release);
+  for (const file of [
+    "restart.ps1", "lib/pui-windows-runtime.ps1", "lib/pui-app-mode.js", "lib/pui-app-mode.ps1",
+    "lib/pui-desktop-build.ps1", "desktop/Pui.cs",
+    "restart.sh", "lib/pui-mac-app-mode.js", "lib/pui-mac-build.js", "desktop/Pui.swift", "assets/icons/icon-512.png",
+    "desktop/MacIcon.swift", "assets/icons/maskable-512.png",
+    ...[16, 24, 32, 48, 64, 128, 256].map(size => `assets/icons/icon-${size}.png`),
+  ]) {
+    const error = "missing required release file " + file;
+    assert.ok(missing.includes(error), file);
+    assert.ok(!historical.includes(error), file);
   }
 });
 
@@ -342,6 +384,9 @@ test("1.4.0 certifies the complete Pi 1.x composition and goal policy", () => {
   release.stack.retiredPiPackages = release.stack.retiredPiPackages.filter(spec => spec !== "npm:pi-fff");
   assert.match(validateRelease(release).join("\n"), /pi-fff/);
   assert.equal(managedComposition(release.stack).fuzzyFileFinder, "pi-fff@0.1.14");
+  release.stack.reasoningSummaryPatch.revision = 26;
+  assert.match(validateRelease(release).join("\n"), /reasoningSummaryPatch.revision must be at least 27/);
+  release.version = "1.4.1";
   release.stack.reasoningSummaryPatch.revision = 25;
   assert.match(validateRelease(release).join("\n"), /reasoningSummaryPatch.revision must be at least 26/);
   release.stack.reasoningSummaryPatch.revision = 24;

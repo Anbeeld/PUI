@@ -483,29 +483,29 @@ test("install and update refuse unverified or busy subagents, allowing the old W
 
 test("staged apply rechecks Pi Web idle immediately before stopping the server", () => {
   const powershell = read("update.ps1");
-  assert.ok(powershell.indexOf("/api/agent/running") < powershell.indexOf("Stop-Process"));
+  assert.ok(powershell.indexOf("/api/agent/running") < powershell.indexOf("Stop-PuiBackend"));
 
   const shell = read("update.sh");
   const idle = shell.indexOf("/api/agent/running");
   const mutation = shell.indexOf("npm install -g");
   assert.ok(idle !== -1 && mutation !== -1 && idle < mutation, "update.sh: idle check must precede package mutation");
   const stopPhase = shell.slice(idle, mutation);
-  for (const stop of ['launchctl unload "$PLIST"', 'systemctl --user stop "$SERVICE_NAME"', "stop_piweb_processes"]) {
+  for (const stop of ['stop-mac --idle', 'systemctl --user stop "$SERVICE_NAME"', "stop_piweb_processes"]) {
     assert.ok(stopPhase.includes(stop), `update.sh: ${stop} must run after the idle check and before package mutation`);
   }
 });
 
 test("staged apply verifies Pi Web is actually stopped before mutating the global package", () => {
   const powershell = read("update.ps1");
-  const psStop = powershell.indexOf("Stop-Process");
+  const psStop = powershell.indexOf("Stop-PuiBackend");
   const psAbort = powershell.indexOf("could not stop Pi Web");
   const psInstall = powershell.indexOf("updating @agegr/pi-web...");
   assert.ok(psStop !== -1 && psAbort > psStop, "update.ps1: stop verification must follow the stop attempt");
   assert.ok(psAbort !== -1 && psAbort < psInstall, "update.ps1: must abort before the pi-web npm install when Pi Web is still running");
-  assert.match(powershell, /Get-NetTCPConnection/, "update.ps1: port-listener fallback covers WMI enumeration misses");
+  assert.match(read("lib/pui-windows-runtime.ps1"), /Get-NetTCPConnection/, "update.ps1: port-listener fallback covers WMI enumeration misses");
 
   const shell = read("update.sh");
-  const shStop = shell.indexOf("stop_piweb_processes", shell.indexOf('launchctl unload "$PLIST"'));
+  const shStop = shell.indexOf("stop_piweb_processes", shell.indexOf('stop-mac --idle', shell.indexOf("STOP_PHASE=1")));
   const shAbort = shell.indexOf("could not stop Pi Web");
   const shInstall = shell.indexOf('echo "  updating @agegr/pi-web..."');
   assert.ok(shStop !== -1 && shAbort > shStop, "update.sh: stop verification must follow the process stop");
@@ -553,6 +553,8 @@ test("an interrupted update starts the stopped service manager and waits for hea
       "SERVICE_NAME=pui-piweb",
       "PLIST_LABEL=com.pui.piweb",
       `PLIST="${plist}"`,
+      "SCRIPT_DIR=.",
+      'node() { [ "$1" = ./lib/pui-updater.js ] && [ "$2" = recover-mac ] && launchctl "$2"; }',
       helpers,
       recovery,
       "AUTOSTART_CONFIGURED=1",
@@ -581,7 +583,7 @@ test("an interrupted update starts the stopped service manager and waits for hea
     }
   };
 
-  leg("macOS", (plist) => [/print gui\/\d+\/com\.pui\.piweb/, new RegExp(`load ${escapeRegExp(plist)}`)]);
+  leg("macOS", () => [/recover-mac/]);
   leg("Linux", () => [/--user start pui-piweb/]);
 });
 
@@ -637,33 +639,36 @@ test("updater process helpers never spawn visible console windows on Windows", (
 
 test("staged apply requires stable Windows Pi Web health after restart", () => {
   const powershell = read("update.ps1");
-  assert.match(powershell, /function Wait-PiWebStopped/, "update.ps1: restart must verify the old process is gone");
-  assert.match(powershell, /function Wait-PiWebHealthy/, "update.ps1: restart must use a shared health gate");
-  assert.match(powershell, /StatusCode -eq 200/, "update.ps1: health gate must require HTTP 200");
-  assert.match(powershell, /-ErrorAction Stop/, "update.ps1: health failures must be catchable");
+  const runtime = read("lib/pui-windows-runtime.ps1");
+  assert.match(runtime, /function Wait-PiWebStopped/, "update.ps1: restart must verify the old process is gone");
+  assert.match(runtime, /function Wait-PiWebHealthy/, "update.ps1: restart must use a shared health gate");
+  assert.match(runtime, /StatusCode -eq 200/, "update.ps1: health gate must require HTTP 200");
+  assert.match(runtime, /-ErrorAction Stop/, "update.ps1: health failures must be catchable");
 
   const restart = powershell.indexOf("restarting pi-web");
-  const restartStop = powershell.indexOf("foreach ($pidToStop in @(Get-PiWebPid))", restart);
+  const restartStop = powershell.indexOf("Stop-PuiBackend $previousApp", restart);
   const restartLaunch = powershell.indexOf("Start-PiWebHidden", restartStop);
   const stopGate = powershell.indexOf("Wait-PiWebStopped", restartStop);
   const healthGate = powershell.indexOf("Wait-PiWebHealthy", restartLaunch);
   assert.ok(restartStop !== -1 && stopGate > restartStop && stopGate < restartLaunch, "update.ps1: restart must wait for Pi Web to stop before launch");
   assert.ok(restartLaunch !== -1 && healthGate > restartLaunch, "update.ps1: stable health gate must follow the restart");
-  assert.match(powershell, /if \(-not \(Start-PiWebHidden\)\)/, "update.ps1: the restart uses the shared hidden launcher");
-  assert.match(powershell, /function Start-PiWebHidden \{[\s\S]*Start-Process -FilePath \$env:ComSpec/, "update.ps1: the shared launcher starts the absolute hidden command");
+  assert.match(powershell, /Start-PiWebHidden -App \$app/, "update.ps1: the restart uses the shared hidden launcher");
+  assert.match(runtime, /function Start-PiWebHidden \{[\s\S]*Start-Process -FilePath \$env:ComSpec/, "update.ps1: the shared launcher starts the absolute hidden command");
   assert.match(powershell, /pi-web hidden launch requested/);
   assert.match(powershell, /pi-web restarted hidden and is running and healthy/);
 
   const doctor = read("doctor.ps1");
-  assert.match(doctor, /Invoke-WebRequest \$piWebUrl -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop/, "doctor.ps1: health failures must be terminating and catchable");
-  assert.match(doctor, /StatusCode -eq 200/, "doctor.ps1: health check must require HTTP 200");
+  assert.match(doctor, /Wait-PiWebHealthy -Attempts 1 -Consecutive 1/, "doctor.ps1: check both Web endpoints in one probe");
+  assert.match(runtime, /Invoke-WebRequest \$Stack.piWeb.url -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop/, "doctor.ps1: health failures must be terminating and catchable");
+  assert.match(runtime, /StatusCode -eq 200[\s\S]+\/api\/agent\/running/, "doctor.ps1: require HTTP 200 and an activity response");
   assert.match(doctor, /Pi Web health" "FAIL"/, "doctor.ps1: a configured but down Pi Web must fail diagnostics");
 });
 
 test("staged apply restarts Pi Web through the absolute hidden command and gates on health", () => {
   const powershell = read("update.ps1");
-  assert.match(powershell, /Start-Process -FilePath \$env:ComSpec/, "update.ps1: restart must use a detached hidden command");
-  assert.match(powershell, /PI_WEB_SKIP_VERSION_CHECK=1/, "update.ps1: restart must suppress Pi Web's competing updater");
+  const runtime = read("lib/pui-windows-runtime.ps1");
+  assert.match(runtime, /Start-Process -FilePath \$env:ComSpec/, "update.ps1: restart must use a detached hidden command");
+  assert.match(runtime, /\$env:PI_WEB_SKIP_VERSION_CHECK = "1"/, "update.ps1: restart must suppress Pi Web's competing updater");
   assert.match(powershell, /Get-PiWebPid/, "update.ps1: restart stop must reuse the hardened pi-web detection");
   const restart = powershell.indexOf("restarting pi-web");
   const healthGate = powershell.indexOf("HTTP 200 within 60s");
@@ -679,7 +684,7 @@ test("installers refuse to replace shared runtimes without both idle gates", () 
   for (const file of ["install.ps1", "install.sh"]) {
     const content = read(file);
     const piWebIdle = content.indexOf("/api/agent/running");
-    const stop = file.endsWith(".ps1") ? content.indexOf("Stop-Process") : content.indexOf("if ! stop_existing_piweb_autostart");
+    const stop = file.endsWith(".ps1") ? content.indexOf("Stop-PuiBackend") : content.indexOf("if ! stop_existing_piweb_autostart");
     const standalone = content.lastIndexOf("standalone-busy");
     const mutation = file.endsWith(".ps1")
       ? content.indexOf('Invoke-Npm -NpmArgs @("install"', stop)
@@ -692,7 +697,7 @@ test("installers refuse to replace shared runtimes without both idle gates", () 
 test("staged apply rechecks standalone Pi after stopping Pi Web and before package mutation", () => {
   for (const file of ["update.ps1", "update.sh"]) {
     const content = read(file);
-    const stop = content.indexOf(file.endsWith(".ps1") ? "Stop-Process" : 'launchctl unload "$PLIST"');
+    const stop = content.indexOf(file.endsWith(".ps1") ? "Stop-PuiBackend" : 'stop-mac --idle', file.endsWith(".sh") ? content.indexOf("STOP_PHASE=1") : 0);
     const standalone = content.lastIndexOf("standalone-busy");
     const mutation = content.indexOf("npm install -g", stop);
     assert.ok(stop < standalone && standalone < mutation, file);
@@ -761,10 +766,12 @@ test("uninstall preserves drifted autostart entries and removes only canonical e
   assert.match(shell, /pui-piweb\.service/);
 
   const powershell = read("uninstall.ps1");
-  assert.match(powershell, /Get-Content[\s\S]*vbsContent|ReadAllText[\s\S]*launcherVbs/);
-  assert.match(powershell, /launcher.*differs|launcher.*preserving|preserving.*launcher/i);
-  assert.match(powershell, /pui-piweb\.bat/);
-  assert.match(powershell, /complete canonical|exact.*shape|canonical/i);
+  assert.match(powershell, /Remove-PuiAppMode -StopBackend/);
+  const app = read("lib/pui-app-mode.js");
+  assert.match(app, /key === "vbs" \? ownedVbs[\s\S]*?Preserving modified/);
+  assert.match(app, /pui-piweb\.bat/);
+  assert.match(app, /batHashes = new Set\(\[hash\(canonicalBat\)/);
+  assert.match(app, /key === "bat" \? batHashes\.has\(digest\)[\s\S]*?if \(owned\) fs\.unlinkSync[\s\S]*?else console\.error\("Preserving modified/);
 });
 
 test("doctor fails on missing or drifted native MCP configuration", () => {
@@ -866,7 +873,9 @@ test("macOS LaunchAgents inherit the active Pi Web and Node bin directory", () =
   for (const file of ["install.sh", "update.sh"]) {
     const content = read(file);
     assert.match(content, /PIWEB_PATH=.*dirname "\$PIWEB_BIN"/);
-    assert.match(content, /<key>PATH<\/key><string>\$PIWEB_PATH<\/string>/);
+    assert.match(content, /"\$MAC_APP" apply "\$MAC_APP_ID" "\$PIWEB_BIN"/);
+    assert.match(read("lib/pui-mac-app-mode.js"), /macLaunchAgentText\(piweb, path.dirname\(piweb\) \+ ":" \+ process.env.PATH\)/);
+    assert.match(read("lib/pui-updater.js"), /<key>PATH<\/key><string>.*xml\(envPath\).*<\/string>/);
   }
 });
 
@@ -894,15 +903,16 @@ test("macOS LaunchAgents restart Pi Web after unsuccessful exits", () => {
   const restartOnFailure = /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>\s*<\/dict>/;
   for (const file of ["install.sh", "update.sh"]) {
     const content = read(file);
-    assert.match(content, restartOnFailure);
-    assert.doesNotMatch(content, /<key>KeepAlive<\/key><false\/>/);
+    assert.match(read("lib/pui-updater.js"), restartOnFailure);
+    assert.match(content, /"\$MAC_APP" apply/);
+    assert.doesNotMatch(read("lib/pui-updater.js"), /<key>KeepAlive<\/key><false\/>/);
   }
 });
 
 test("Unix lifecycle managers are stopped before Pi Web package mutation", () => {
   for (const file of ["install.sh", "update.sh"]) {
     const content = read(file);
-    const managerStop = content.indexOf('launchctl unload "$PLIST"');
+    const managerStop = content.indexOf("stop-mac --idle", file === "update.sh" ? content.indexOf("STOP_PHASE=1") : 0);
     const mutation = content.indexOf("npm install -g");
     assert.ok(managerStop !== -1 && mutation !== -1 && managerStop < mutation, `${file}: service manager must stop before package mutation`);
     assert.ok(content.indexOf('systemctl --user stop "$SERVICE_NAME"') < mutation, `${file}: systemd stop must precede package mutation`);
@@ -940,7 +950,7 @@ test("doctor scripts do not advertise an unimplemented repair mode", () => {
 
 test("full uninstall stops Pi Web before removing its global package", () => {
   const powershell = read("uninstall.ps1");
-  const stopIndex = powershell.indexOf("Stop-Process");
+  const stopIndex = powershell.indexOf("Remove-PuiAppMode -StopBackend");
   const uninstallIndex = powershell.indexOf('npm uninstall -g "@agegr/pi-web"');
   assert.notEqual(stopIndex, -1);
   assert.ok(stopIndex < uninstallIndex);
@@ -959,11 +969,24 @@ test("uninstall completion text does not claim Pi remains after full removal", (
 test("Windows VBS autostart launcher is written without a UTF-8 BOM", () => {
   // Windows Script Host cannot parse UTF-8 with BOM: the EF BB BF prefix
   // surfaces as "Invalid character" (800A0408) at line 1, char 1 on login.
-  for (const file of ["install.ps1", "update.ps1"]) {
-    const content = read(file);
-    assert.doesNotMatch(content, /WriteAllText\(\$launcherVbs[^)]*\$true\)/);
-    assert.match(content, /WriteAllText\(\$launcherVbs[^)]*UTF8Encoding]::new\(\$false\)\)/);
-  }
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-vbs-"));
+  try {
+    const helper = path.join(repoRoot, "lib/pui-app-mode.js");
+    const command = (action, ...args) => {
+      const result = spawnSync(process.execPath, [helper, action, temp, temp, temp, temp, ...args], {
+        env: { ...process.env, TEMP:temp, TMP:temp, TMPDIR:temp }, encoding:"utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    const { id } = command("plan", "Web", "1", "install", "true", "false");
+    command("apply", id);
+    command("commit", id);
+    const vbs = fs.readFileSync(path.join(temp, "pui-piweb.vbs"));
+    assert.equal(vbs.subarray(0, 3).toString(), "Set");
+    assert.match(vbs.toString(), /PI_WEB_SKIP_VERSION_CHECK=1&&""[^\n]+pi-web.cmd"" --no-open", 0, False$/);
+    for (const name of ["install", "update"]) assert.match(read(name + ".ps1"), /Set-PuiAppMode/);
+  } finally { fs.rmSync(temp, { recursive:true, force:true }); }
 });
 
 test("an interrupted Unix update restores Pi Web before it exits", () => {
@@ -971,8 +994,10 @@ test("an interrupted Unix update restores Pi Web before it exits", () => {
   assert.match(shell, /finish_update_on_exit\(\) \{[\s\S]*recover_piweb_service[\s\S]*restore_background_patch_on_exit "\$exit_status"/,
     "update.sh: Pi Web recovery runs before prompt artifact restoration");
   const recovery = shell.slice(shell.indexOf("recover_piweb_service() {"), shell.indexOf("finish_update_on_exit() {"));
-  assert.match(recovery, /launchctl load "\$PLIST"/, "update.sh: recovery reloads a booted-out LaunchAgent");
-  assert.match(recovery, /launchctl kickstart -k/, "update.sh: recovery restarts a loaded LaunchAgent");
+  assert.match(recovery, /pui-updater.js" recover-mac/, "update.sh: recovery uses the verified launcher for macOS");
+  const updater = read("lib/pui-updater.js");
+  assert.match(updater, /command === "recover-mac".*ensurePiWebRunning/);
+  assert.match(updater, /"kickstart", label.*"load", plist/, "managed recovery supports loaded and booted-out jobs");
   assert.match(recovery, /systemctl --user start "\$SERVICE_NAME"/, "update.sh: recovery starts the systemd unit");
   assert.match(recovery, /nohup "\$PIWEB_RECOVERY_BIN" --no-open/, "update.sh: recovery relaunches Pi Web without a service manager");
   assert.match(shell, /PIWEB_STOPPED=1[\s\S]*stop_piweb_processes/, "update.sh: stopping Pi Web arms the recovery");
@@ -994,10 +1019,20 @@ test("lifecycle scripts stop only the installed Pi Web package", () => {
     assert.doesNotMatch(codeOnly(content), /\bpgrep\b/, `${file}: Pi Web detection must not rely on pgrep`);
     assert.match(content, /ps -eo pid=,args=/, `${file}: Pi Web detection reads the process snapshot`);
   }
-  for (const file of ["install.ps1", "update.ps1", "uninstall.ps1"]) {
-    const content = read(file);
-    assert.match(content, /node_modules.*@agegr.*pi-web/);
-  }
+  for (const file of ["install.ps1", "update.ps1"]) assert.match(read(file), /Stop-PuiBackend \$previousApp/);
+  assert.match(read("uninstall.ps1"), /Remove-PuiAppMode -StopBackend/);
+  const runtime = read("lib/pui-windows-runtime.ps1");
+  assert.match(runtime, /function Stop-PuiBackend[\s\S]+Mutex[\s\S]+stop-managed/);
+  assert.doesNotMatch(runtime, /Invoke-PuiDesktop \$App "--stop"/);
+  const updater = read("lib/pui-updater.js");
+  assert.match(updater, /node_modules.*@agegr.*pi-web/);
+  assert.match(updater, /GetOwnerSid[\s\S]+Get-NetTCPConnection[\s\S]+unverified process/);
+});
+
+test("Windows shutdown times out at the CIM process and waits for cleanup before releasing locks", () => {
+  assert.match(read("lib/pui-updater.js"), /WINDOWS_STOP_MANAGED\], \{[^}]*timeout: 60000/);
+  assert.match(read("desktop/Pui.cs"), /worker\.WaitForExit\(\)/);
+  assert.match(read("lib/pui-windows-runtime.ps1"), /launcher\.WaitForExit\(\)/);
 });
 
 test("goal drift blocks activation and the retired adapter patch is absent", () => {
@@ -1066,7 +1101,7 @@ test("legacy workers wait for subagent idle and newer workers defer before snaps
 test("a busy standalone process is detected before shutdown and rechecked after shutdown", () => {
   for (const file of ["update.sh", "update.ps1", "install.sh", "install.ps1"]) {
     const s = codeOnly(read(file));
-    const stop = s.indexOf(file.endsWith("ps1") ? "Stop-Process" : file === "update.sh" ? 'launchctl unload "$PLIST"' : "if ! stop_existing_piweb_autostart");
+    const stop = s.indexOf(file.endsWith("ps1") ? "Stop-PuiBackend" : file === "update.sh" ? 'stop-mac --idle' : "if ! stop_existing_piweb_autostart", file === "update.sh" ? s.indexOf("STOP_PHASE=1") : 0);
     assert.ok(s.indexOf("standalone-busy") >= 0 && s.indexOf("standalone-busy") < stop && stop < s.lastIndexOf("standalone-busy"), file);
   }
 });
@@ -1149,7 +1184,7 @@ test("update.sh stops the service manager on every post-stop retry and keeps AUT
       'LIB=fixture MCP_NATIVE=fixture MCP_SHARED=fixture PI_SETTINGS=fixture package_dir=fixture',
       'jget() { echo fixture; }',
       'back_up_config() { :; }',
-      'node() { if [ "$1" = -e ]; then command node "$@"; else case "$2" in resolve-*) echo fixture ;; snapshot-packages|preflight-mcp|validate) return 0 ;; *) return 1 ;; esac; fi; }',
+      'node() { if [ "$1" = -e ]; then command node "$@"; else case "$2" in resolve-*) echo fixture ;; mac-disabled) echo no ;; stop-mac) [ "$3" = --idle ] && launchctl unload "$PLIST" ;; snapshot-packages|preflight-mcp|validate) return 0 ;; *) return 1 ;; esac; fi; }',
       "AUTOSTART_CONFIGURED=0",
       "PIWEB_STOPPED=0",
       "STOP_PHASE=0",
@@ -1231,5 +1266,39 @@ test("web search patch is managed on both platforms with rollback before activat
     assert.match(update, /(?:WEB_ACCESS_PATCH"|\$webAccessPatch) restore-snapshot/);
     assert.match(update, /(?:WEB_ACCESS_PATCH"|\$webAccessPatch) apply/);
     assert.ok(update.search(/(?:WEB_ACCESS_PATCH"|\$webAccessPatch) spawn-guard/) > update.indexOf("target-validation"));
+  }
+});
+
+test("Mac lifecycle prepares before stopping, commits after validation and opens only after unlock", () => {
+  const install = read("install.sh");
+  assert.match(install, /--app-mode/);
+  assert.match(install, /--reinstall-app/);
+  assert.match(install, /pui-update-extension\.js" verify[\s\S]*pui-web-integration\.js" verify[\s\S]*prepare reinstall/);
+  assert.match(install, /prepare install[\s\S]*if ! stop_existing_piweb_autostart[\s\S]*mac-health[\s\S]*commit "\$MAC_APP_ID"[\s\S]*unlock[\s\S]*open_mac_app/);
+  assert.match(read("update.sh"), /prepare update[\s\S]*stop-mac --idle[\s\S]*apply "\$MAC_APP_ID"[\s\S]*doctor.sh[\s\S]*commit "\$MAC_APP_ID"/);
+  assert.match(read("doctor.sh"), /pui-mac-app-mode.js" verify/);
+  assert.match(read("uninstall.sh"), /pui-mac-app-mode.js" remove/);
+});
+
+test("Mac staged update respects disabled launchd overrides with a retained plist", () => {
+  const source = read("update.sh");
+  const stop = source.slice(source.indexOf("while :; do", source.indexOf("STOP_PHASE=1")), source.indexOf('  elif [ "$OS_NAME" = "Linux"', source.indexOf("STOP_PHASE=1")));
+  const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles, "Git", "bin", "bash.exe") : "bash";
+  for (const running of [0, 1]) {
+    const result = spawnSync(bash, ["-s"], { encoding: "utf8", input: [
+      "set -eu", "OS_NAME=macOS PLIST=update.sh SCRIPT_DIR=. AUTOSTART_CONFIGURED=0 PIWEB_STOPPED=0",
+      'node() { case "$2" in mac-disabled) echo yes ;; stop-mac) return 0 ;; *) exit 9 ;; esac; }',
+      "piweb_running() { return " + (1 - running) + "; }",
+      stop, "fi", "break", "done", 'echo "$AUTOSTART_CONFIGURED:$PIWEB_STOPPED"',
+    ].join("\n") });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "0:" + running);
+  }
+});
+
+test("Mac recovery delegates to the verified launcher without unconditional kickstart", () => {
+  for (const file of ["install.sh", "update.sh"]) {
+    assert.match(read(file), /pui-updater.js" recover-mac/);
+    assert.doesNotMatch(read(file), /launchctl kickstart -k/);
   }
 });

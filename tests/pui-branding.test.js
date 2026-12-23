@@ -48,6 +48,26 @@ test("branding migrates the previous display-mode title expression", () => {
   assert.equal(replaceBranding(previous), 'const tab=project?`PUI - ${project}`:"PUI";');
 });
 
+test("only the new-session heading gains the current PUI release on install and reapply", () => {
+  for (const runtime of ["e", "i"]) {
+    const heading = (name) => `(0,${runtime}.jsx)("span",{className:"new-session-brand-name",children:"${name}"})`;
+    const versioned = (version) =>
+      `(0,${runtime}.jsxs)("span",{className:"new-session-brand-name",children:["PUI ",(0,${runtime}.jsx)("span",{style:{fontSize:"calc(1em - 6px)"},children:"v${version}"})]})`;
+    const current = versioned(require("../package.json").version);
+    for (const name of ["Pi Web", "PUI", "PUI v0.9.8", "PUI v2.0.1"]) {
+      assert.equal(replaceBranding(heading(name)), current);
+    }
+    for (const version of ["0.9.8", "2.0.1"]) {
+      assert.equal(replaceBranding(versioned(version)), current);
+    }
+    assert.equal(replaceBranding(current), current);
+    assert.equal(replaceBranding(heading("Custom")), heading("Custom"));
+    const custom = versioned("0.9.8").replace("calc(1em - 6px)", "90%");
+    assert.equal(replaceBranding(custom), custom);
+  }
+  assert.equal(replaceBranding('{className:"other",children:"Pi Web"}'), '{className:"other",children:"PUI"}');
+});
+
 test("apply changes only top-level Pi Web branding surfaces to PUI", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-branding-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

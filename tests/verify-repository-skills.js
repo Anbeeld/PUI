@@ -42,6 +42,42 @@ async function verifyTool(root, skills) {
   }
 }
 
+// Exercise the published tool factories in isolation. Keep Pi's real scheduler
+// and replace only the model and I/O so no shell or account is required.
+async function verifyScheduling(root, factories, cwd) {
+  const resolve = createRequire(path.join(root, "package.json")).resolve;
+  const core = path.dirname(resolve("@earendil-works/pi-agent-core/package.json"));
+  const { runAgentLoop } = await import(pathToFileURL(path.join(core, "dist/index.js")));
+  const tools = ["Bash", "PowerShell", "Write", "Edit", "Read", "Grep", "Find", "Ls"]
+    .map(name => factories["create" + name + "Tool"](cwd));
+  const trace = [];
+  for (const tool of tools) {
+    const serial = ["bash", "powershell", "write", "edit"].includes(tool.name);
+    assert.equal(tool.executionMode === "sequential", serial, tool.name);
+    tool.parameters = { type: "object", properties: {} };
+    tool.execute = async (id) => {
+      trace.push("start " + id);
+      await new Promise(resolve => setImmediate(resolve));
+      trace.push("end " + id);
+      return { content: [{ type: "text", text: "ok" }] };
+    };
+  }
+  for (const pair of [["write", "bash"], ["edit", "powershell"], ["write", "read"], ["read", "read"]]) {
+    trace.length = 0;
+    let first = true;
+    const stream = () => {
+      const content = first ? pair.map((name, i) => ({ type: "toolCall", id: String(i), name, arguments: {} })) : [];
+      first = false;
+      return Object.assign([], { result: () => ({ role: "assistant", content, stopReason: content.length ? "toolUse" : "stop" }) });
+    };
+    await runAgentLoop([{ role: "user", content: "test" }], { messages: [], tools },
+      { model: {}, convertToLlm: messages => messages }, () => {}, undefined, stream);
+    assert.deepEqual(trace, pair[0] === "read"
+      ? ["start 0", "start 1", "end 0", "end 1"]
+      : ["start 0", "end 0", "start 1", "end 1"], pair.join(" + "));
+  }
+}
+
 async function verify(root, mode) {
   const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "pui-skills-"));
   process.on("exit", () => fs.rmSync(home, { recursive: true, force: true }));
@@ -56,6 +92,7 @@ async function verify(root, mode) {
   const load = file => import(pathToFileURL(path.join(root, "dist", file)));
   const bundle = mode === "cli";
   const cli = bundle && await load("bundle/chunks/chunk-A6IMDCBN.js");
+  await verifyScheduling(root, cli || await load("core/tools/index.js"), home);
   const { DefaultResourceLoader } = cli || await load("core/resource-loader.js");
   const { SettingsManager } = cli || await load("core/settings-manager.js");
   const { hasTrustRequiringProjectResources } = await load(bundle ? "bundle/chunks/chunk-NNJPE6BD.js" : "core/trust-manager.js");
@@ -112,7 +149,7 @@ async function verify(root, mode) {
   add(cwd, ".github", "late");
   await loader.reload();
   assert.ok(loader.getSkills().skills.some(s => s.name === "late"));
-  console.log(mode + " repository skill trust, discovery and load_skill passed");
+  console.log(mode + " tool scheduling, repository skill trust, discovery and load_skill passed");
 }
 
 verify(...process.argv.slice(2)).catch(error => {

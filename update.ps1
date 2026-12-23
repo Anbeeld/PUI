@@ -35,6 +35,9 @@ $deferredIdle = $false
 $packagesMutated = $false
 $stopPhase = $false
 $stagedRun = $false
+$stagedLock = $null
+$prepared = $null
+$app = $null
 
 try {
 
@@ -108,13 +111,42 @@ Write-Host "=== PUI update (Windows) ===" -ForegroundColor Cyan
 
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
 
+$Stack = Get-Content (Join-Path $ScriptDir "stack.json") -Raw | ConvertFrom-Json
+. (Join-Path $ScriptDir "lib\pui-app-mode.ps1")
+. (Join-Path $ScriptDir "lib\pui-windows-runtime.ps1")
+try {
+  Assert-PuiWindowsCommands
+  foreach ($tool in "Node","npm","Git") { $null = Get-RequiredToolVersion $tool }
+} catch { Write-Host "  Update prerequisite failed: $_" -ForegroundColor Red; exit 1 }
+$stagedLock = Enter-PuiLifecycle staged
 $pkgs = @(& node (Join-Path $ScriptDir "lib\pui-release.js") effective $ScriptDir piPackages)
 if ($LASTEXITCODE -ne 0) { exit 1 }
-# 1. back up files PUI may modify
-$Stack = Get-Content (Join-Path $ScriptDir "stack.json") -Raw | ConvertFrom-Json
 function Expand-Path($p) { if ($p -match '^~') { return (Join-Path $env:USERPROFILE ($p -replace '^~[\\/]?','')) }; return $p }
 $Lib = Join-Path $ScriptDir "lib\pui-config.js"
 $piAgentDir = Expand-Path $Stack.configPaths.piAgentDir
+function Get-PuiInstalledVersion {
+  $manifest = Join-Path $piAgentDir "extensions\pui-update\manifest.json"
+  if (-not (Test-Path -LiteralPath $manifest)) { return }
+  $version = & node -e 'console.log(require(process.argv[1]).readCertifiedManifest(process.argv[2]).puiVersion)' (Join-Path $ScriptDir "lib\pui-updater.js") $manifest
+  if ($LASTEXITCODE -ne 0) { throw "Could not verify the installed PUI identity" }
+  return $version
+}
+try { $previousVersion = Get-PuiInstalledVersion }
+catch {
+  # An interrupted extension replacement must not prevent certified rollback.
+  Write-Warning "Previous PUI identity unavailable: $_"
+  $previousVersion = $null
+}
+try {
+  $prepared = Prepare-PuiAppMode -Root $ScriptDir -Stack $Stack -Update -PreviousVersion $previousVersion -AllowWebFallback
+} catch { Write-Host "  Windows app preflight failed: $_" -ForegroundColor Red; exit 1 }
+$previousApp = $prepared.Previous
+# A fallback must be able to stop and recover Pi Web without launching the old EXE.
+if ($previousApp.Mode -eq "Desktop" -and $prepared.Mode -eq "Web") {
+  $previousApp = @{ Mode = "Web"; Autostart = $previousApp.Autostart }
+}
+
+# 1. back up files PUI may modify
 $mcpNative = Expand-Path $Stack.configPaths.mcpNative
 $mcpShared = Expand-Path $Stack.configPaths.mcpShared
 $piSettings = Expand-Path $Stack.configPaths.piSettings
@@ -356,81 +388,40 @@ if (Test-Path $puiModelPolicy) {
 }
 
 # 2. update pi-web
-# Stop any running pi-web process before npm install (avoids EBUSY on Windows).
-# Detection combines a command-line match with a port-listener fallback so a
-# transient WMI enumeration miss cannot leave a running pi-web unreported.
-function Get-PiWebPid {
-  $pids = @{}
-  foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.CommandLine -match '[\\/]node_modules[\\/]@agegr[\\/]pi-web[\\/]'
-  })) { $pids[[int]$p.ProcessId] = $true }
-  try {
-    foreach ($conn in @(Get-NetTCPConnection -LocalPort $Stack.piWeb.port -State Listen -ErrorAction Stop)) {
-      $ownerPid = [int]$conn.OwningProcess
-      if ($ownerPid -gt 0 -and -not $pids.ContainsKey($ownerPid)) {
-        $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-        if ($owner -and $owner.Name -match '^node(\.exe)?$') { $pids[$ownerPid] = $true }
-      }
-    }
-  } catch {}
-  return @($pids.Keys)
-}
-function Wait-PiWebStopped {
-  param([int]$Attempts = 15)
-  for ($wait = 0; $wait -lt $Attempts; $wait += 1) {
-    if (@(Get-PiWebPid).Count -eq 0) { return $true }
-    Start-Sleep -Seconds 1
+function Assert-PuiBridgeVersion([string]$Version) {
+  $bridge = Invoke-RestMethod "$($Stack.piWeb.url)/api/app-update?identity=1" -TimeoutSec 10 -MaximumRedirection 0 -ErrorAction Stop
+  if (-not $Version -or $bridge.currentVersion -isnot [string] -or $bridge.currentVersion -cne $Version) {
+    throw "Pi Web bridge did not report the installed PUI version $Version"
   }
-  return (@(Get-PiWebPid).Count -eq 0)
 }
-function Wait-PiWebHealthy {
-  param([int]$Attempts = 30, [int]$Consecutive = 2)
-  $healthyCount = 0
-  for ($attempt = 0; $attempt -lt $Attempts; $attempt += 1) {
-    try {
-      $response = Invoke-WebRequest $Stack.piWeb.url -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
-      if ([int]$response.StatusCode -eq 200) {
-        $healthyCount += 1
-        if ($healthyCount -ge $Consecutive) { return $true }
-      } else { $healthyCount = 0 }
-    } catch { $healthyCount = 0 }
-    Start-Sleep -Seconds 2
-  }
-  return $false
-}
-function Start-PiWebHidden {
-  # Hidden launch through the absolute npm shim so update and rollback observe
-  # the same process as the logon registration.
-  $piWebCmd = "$env:APPDATA\npm\pi-web.cmd"
-  if (-not (Test-Path $piWebCmd)) { return $false }
-  $previousSkipVersionCheck = $env:PI_WEB_SKIP_VERSION_CHECK
-  $previousPreference = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-  try {
-    $env:PI_WEB_SKIP_VERSION_CHECK = "1"
-    $launchArgs = '/d /s /c ""{0}" --no-open"' -f $piWebCmd
-    Start-Process -FilePath $env:ComSpec -ArgumentList $launchArgs -WindowStyle Hidden | Out-Null
-  } catch {
-    Write-Host "  could not launch pi-web: $($_.Exception.Message)" -ForegroundColor Red
-    return $false
-  } finally {
-    $ErrorActionPreference = $previousPreference
-    if ($null -eq $previousSkipVersionCheck) { Remove-Item Env:PI_WEB_SKIP_VERSION_CHECK -ErrorAction SilentlyContinue }
-    else { $env:PI_WEB_SKIP_VERSION_CHECK = $previousSkipVersionCheck }
-  }
-  return $true
-}
+
 function Restore-PiWebAfterInterruptedUpdate {
   # Once per update: put Pi Web back when this run stopped it and never reached
   # a healthy restart.
   if (-not $piWebStopped -or $piWebHealthy -or $piWebRecoveryAttempted) { return }
-  $piWebRecoveryAttempted = $true
+  $script:piWebRecoveryAttempted = $true
   Write-Host "  restoring Pi Web after it was stopped for the update..." -ForegroundColor Yellow
-  if (-not (Start-PiWebHidden)) { Write-Host "  Pi Web could not be restarted; start it manually" -ForegroundColor Red; return }
-  $previousPreference = $ErrorActionPreference; $ErrorActionPreference = "Continue"
   try {
-    if (Wait-PiWebHealthy) { $piWebHealthy = $true; Write-Host "  Pi Web is healthy again at $($Stack.piWeb.url)" -ForegroundColor Yellow }
-    else { Write-Host "  Pi Web did not answer at $($Stack.piWeb.url) within 60s; start it manually" -ForegroundColor Red }
-  } finally { $ErrorActionPreference = $previousPreference }
+    if ($stagedLock -and $app) {
+      $recoveredApp = Get-PuiAppMode -Preflight -Mode $prepared.Mode
+      if ($recoveredApp.Mode -cne $prepared.Previous.Mode -or $recoveredApp.Autostart -ne $prepared.Previous.Autostart) {
+        throw "Could not confirm the previous Windows app mode and startup registration"
+      }
+      if ($previousApp.Mode -eq "Desktop") { $previousApp = $recoveredApp }
+    }
+    Start-PiWebHidden -App $previousApp -Reuse
+    if (-not (Wait-PiWebHealthy)) { throw "Pi Web did not answer at $($Stack.piWeb.url) within 60s" }
+    if ($stagedLock) {
+      if (-not $previousVersion -or (Get-PuiInstalledVersion) -cne $previousVersion) {
+        throw "Could not confirm the previous PUI identity. Direct staged apply cannot restore a certified release."
+      }
+      # Older bridges have no offline identity endpoint.
+      if ([version]$previousVersion -ge [version]"1.5.0") { Assert-PuiBridgeVersion $previousVersion }
+      else { Write-Warning "Only the local manifest could be verified for the legacy bridge." }
+    }
+    $script:piWebHealthy = $true
+    Write-Host "  Pi Web is healthy again at $($Stack.piWeb.url)" -ForegroundColor Yellow
+  } catch { Write-Host "  Pi Web recovery validation failed: $_" -ForegroundColor Red }
 }
 
 Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY -ErrorAction SilentlyContinue
@@ -468,18 +459,26 @@ do {
     # Legacy transaction workers interpret every failed script as a rollback.
     Start-Sleep -Seconds 2
   }
-  $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-  try {
-    $stopPhase = $true
-    # Parity with the Unix scripts: a registered autostart means this run owns
-    # restoring Pi Web, so arm recovery even when the process is already gone.
-    $piWebStopped = @(Get-PiWebPid).Count -gt 0 -or $piWebStopped -or (Test-Path (Join-Path ([Environment]::GetFolderPath("Startup")) "pui-piweb.vbs"))
-    foreach ($pidToStop in @(Get-PiWebPid)) { Write-Host "  stopping running pi-web (PID $pidToStop)"; Stop-Process -Id $pidToStop -Force -ErrorAction SilentlyContinue }
-    if (-not (Wait-PiWebStopped)) {
-      Write-Host "  could not stop Pi Web before package mutation; update aborted" -ForegroundColor Red
-      exit 1
+  $piWebStopped = @(Get-PiWebPid).Count -gt 0 -or $piWebStopped -or $previousApp.Autostart
+  Write-Host "  stopping running pi-web if present..."
+  $busy = $false
+  $priorStop = $stopPhase
+  $stopPhase = $true
+  Stop-PuiBackend $previousApp -Busy ([ref]$busy)
+  if ($busy) {
+    $stopPhase = $priorStop
+    if (-not $stopPhase -and $env:PUI_CAN_DEFER_IDLE -eq "1") {
+      $deferredIdle = $true
+      Write-Host "  active Pi Web sessions appeared; update deferred without stopping them" -ForegroundColor Yellow
+      exit 75
     }
-  } finally { $ErrorActionPreference = $prev }
+    Start-Sleep -Seconds 2
+    continue
+  }
+  if (-not (Wait-PiWebStopped)) {
+    Write-Host "  could not stop Pi Web before package mutation; update aborted" -ForegroundColor Red
+    exit 1
+  }
 
   # The identity requirement belongs to the detached worker running the installed
   # extension; a staged release tree has no certified lib/manifest.json beside it.
@@ -492,7 +491,7 @@ do {
     Start-Sleep -Seconds 2
   }
   # Repeat the full idle check if Web returned during the standalone wait.
-} while (@(Get-PiWebPid).Count -gt 0)
+} while ($busy -or @(Get-PiWebPid).Count -gt 0)
 
 # Settings may have changed during either idle wait, including post-stop retries.
 & node $Lib "preflight-mcp" $mcpNative $mcpShared $piSettings | Out-Null
@@ -794,43 +793,23 @@ if ($modelsExit -ne 0) { Write-Host "  model catalog refresh failed" -Foreground
 
 # 7. managed pins converge to stack.json; unrelated package pins are preserved.
 
-# 9. restart pi-web if autostart enabled. Keep the VBS as the logon
-# registration, but launch the absolute npm shim directly so update and
-# rollback receive the same observable health gate as initial installation.
-$startupFolder = [Environment]::GetFolderPath("Startup")
-$launcherVbs = Join-Path $startupFolder "pui-piweb.vbs"
-if (Test-Path $launcherVbs) {
-  Write-Host "  restarting pi-web (autostart registration present)..."
-  # Stop any running pi-web node process so the new binary is picked up.
-  $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-  try {
-    $piWebStopped = $true
-    foreach ($pidToStop in @(Get-PiWebPid)) { Write-Host "    stopping pi-web node (PID $pidToStop)"; Stop-Process -Id $pidToStop -Force -ErrorAction SilentlyContinue }
-    if (-not (Wait-PiWebStopped)) {
-      Write-Host "  could not stop Pi Web before restart; update aborted" -ForegroundColor Red
-      exit 1
-    }
-    $piWebCmd = "$env:APPDATA\npm\pi-web.cmd"
-    if (-not (Test-Path $piWebCmd)) { Write-Host "  Pi Web launcher is missing: $piWebCmd" -ForegroundColor Red; exit 1 }
-    # Refresh the VBS registration so login startup remains hidden and PUI owns
-    # update discovery instead of Pi Web's npm version checker.
-    $vbsContent = @"
-Set WshShell = CreateObject("WScript.Shell")
-WshShell.Run "cmd /c set PI_WEB_SKIP_VERSION_CHECK=1&&""$piWebCmd"" --no-open", 0, False
-"@
-    # No BOM: Windows Script Host rejects UTF-8 BOM with "Invalid character" (800A0408).
-    [System.IO.File]::WriteAllText($launcherVbs, $vbsContent, [System.Text.UTF8Encoding]::new($false))
-    if (-not (Start-PiWebHidden)) { Write-Host "  could not launch pi-web hidden: $piWebCmd" -ForegroundColor Red; exit 1 }
-    Write-Host "    pi-web hidden launch requested"
-    # Require two consecutive HTTP 200 responses so a stale or short-lived
-    # process cannot pass this gate before the doctor smoke suite runs.
-    if (-not (Wait-PiWebHealthy)) { Write-Host "  pi-web did not reach stable running state with HTTP 200 within 60s" -ForegroundColor Red; exit 1 }
-    $piWebHealthy = $true
-    Write-Host "    pi-web restarted hidden and is running and healthy at $($Stack.piWeb.url)"
-  } finally { $ErrorActionPreference = $prev }
-} else {
-  Write-Host "  no autostart registration found; skipping pi-web restart"
-}
+# 9. The outer transaction needs a live bridge even with autostart disabled.
+Write-Host "  restarting pi-web..."
+$piWebStopped = $true
+# A Web startup launcher can return during package mutation. Wait for late
+# work here because the transaction has already passed its deferral point.
+do {
+  $busy = $false
+  Stop-PuiBackend $previousApp -Busy ([ref]$busy)
+  if ($busy) { Start-Sleep -Seconds 2 }
+} while ($busy)
+if (-not (Wait-PiWebStopped)) { throw "Could not stop Pi Web before restart" }
+$app = Set-PuiAppMode -Prepared $prepared
+Start-PiWebHidden -App $app
+Write-Host "    pi-web hidden launch requested ($($app.Mode))"
+if (-not (Wait-PiWebHealthy)) { throw "pi-web did not reach stable running state with HTTP 200 within 60s" }
+# The transaction worker owns final bridge verification and certified rollback.
+if (-not $stagedLock) { $piWebHealthy = $true }
 
 # 10. run smoke suite
 Write-Host "`n=== running smoke suite ===" -ForegroundColor Cyan
@@ -851,12 +830,13 @@ if ($doctorExit -ne 0) {
   if (Get-Command pi-web -ErrorAction SilentlyContinue) { Write-Host "    pi-web: $((Get-Command pi-web).Source)" }
   if (Test-Path $piSettings) { Write-Host "  Backups preserved (restore by copying over the live file):" }
   foreach ($b in $backupFiles) { if ($b) { Write-Host "    $b" } }
-  Write-Host "  The transaction worker will restore and validate the previous certified PUI release." -ForegroundColor Yellow
+  if (-not $stagedLock) { Write-Host "  The transaction worker will restore and validate the previous certified PUI release." -ForegroundColor Yellow }
   Write-Host "  Update NOT declared successful." -ForegroundColor Red
   exit 1
 }
 Assert-NoInjectedFailure "target-validation"
 $puiVersion = (Get-Content (Join-Path $ScriptDir "package.json") -Raw | ConvertFrom-Json).version
+if ($stagedLock) { Assert-PuiBridgeVersion $puiVersion }
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $backgroundPatch spawn-guard $backgroundSnapshot $puiVersion 2>&1 | Out-Null; $backgroundGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
@@ -1014,9 +994,29 @@ if ($sessionCommunicationPatchGuardExit -eq 75 -or $sessionCommunicationPatchGua
   if (-not (Test-Path $sessionCommunicationPatchGuardReady)) { throw "Pi Web session communication rollback guard did not become ready" }
   $sessionCommunicationPatchCommitted = $true
 }
+Complete-PuiAppMode -App $app
+$piWebHealthy = $true
 $packageCommitted = $true
+Write-Host "    pi-web restarted hidden and is running and healthy at $($Stack.piWeb.url)"
 Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
 } finally {
+  try {
+  $restoreBlocked = $false
+  if ($prepared -and -not $packageCommitted) {
+    if ($stagedLock -and $app) {
+      try {
+        Stop-PuiBackend $app
+        if (-not (Wait-PiWebStopped)) { throw "Pi Web is still running" }
+      } catch {
+        $restoreBlocked = $true
+        Write-Host "  FAILED to stop rejected Pi Web: $_. Recovery snapshots retained, including $packageSnapshot" -ForegroundColor Red
+      }
+    }
+    if (-not $restoreBlocked) {
+      try { Undo-PuiAppMode -App $prepared }
+      catch { Write-Host "  FAILED to restore Windows app integration: $_" -ForegroundColor Red }
+    }
+  }
   if ($stagedRun -and -not $packagesMutated) {
     # No package mutation yet. Replaying snapshots could interrupt live sessions.
     foreach ($snapshot in @($packageSnapshot, $webAccessSnapshot, $backgroundSnapshot, $subagentsSnapshot, $reasoningSnapshot, $skillLoaderSnapshot, $sessionTitleSnapshot, $sessionCommunicationSnapshot, $modelCatalogSnapshot, $modelPolicySnapshot, $sessionCommunicationPatchSnapshot)) {
@@ -1028,7 +1028,7 @@ Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
       Write-Host "PUI update aborted before mutation"
       exit 76
     }
-  } elseif ($stagedRun) {
+  } elseif ($stagedRun -and -not $restoreBlocked) {
   if ($packageSnapshot) {
     $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
     try {
@@ -1037,7 +1037,6 @@ Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
       else { Write-Host "  FAILED to restore package artifacts. Recovery snapshot retained at $packageSnapshot" -ForegroundColor Red }
     } finally { $ErrorActionPreference = $prev }
   }
-  Restore-PiWebAfterInterruptedUpdate
   if ($sessionCommunicationPatchSnapshot -and -not $sessionCommunicationPatchCommitted) {
     $sessionCommunicationPatchSnapshotResolved = $false
     $previousPreference = $ErrorActionPreference; $ErrorActionPreference = "Continue"
@@ -1128,6 +1127,12 @@ Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
     else { Write-Host "  FAILED to restore pi-web-access compatibility artifacts; recovery snapshot retained at $webAccessSnapshot" -ForegroundColor Red }
     if ($webAccessSnapshotResolved) { Remove-Item $webAccessSnapshot -Recurse -Force -ErrorAction SilentlyContinue }
   }
+  Restore-PiWebAfterInterruptedUpdate
   }
-  Wait-IfInteractive
+  } finally {
+    if ($stagedLock) { Exit-PuiLifecycle $stagedLock }
+    Wait-IfInteractive
+  }
 }
+# Legacy recovery has no app commit to replace the last guard's skip code.
+exit 0

@@ -6,11 +6,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PIWEB_URL="$(node "$SCRIPT_DIR/lib/pui-stack.js" "$SCRIPT_DIR/stack.json" piWeb.url)"
 PIWEB_PORT="$(node "$SCRIPT_DIR/lib/pui-stack.js" "$SCRIPT_DIR/stack.json" piWeb.port)"
 OS_TYPE="$(uname -s)"
-PLIST="$HOME/Library/LaunchAgents/com.pui.piweb.plist"
 SERVICE_FILE="$HOME/.config/systemd/user/pui-piweb.service"
 MODE=manual
 case "$OS_TYPE" in
-  Darwin) if [ -f "$PLIST" ]; then MODE=launchd; fi ;;
+  Darwin)
+    echo "Restarting PUI (active sessions will be interrupted)..."
+    node "$SCRIPT_DIR/lib/pui-updater.js" restart
+    echo "PUI restarted and healthy at $PIWEB_URL"
+    exit 0 ;;
   Linux) if [ -f "$SERVICE_FILE" ]; then MODE=systemd; fi ;;
   *) echo "Unsupported OS: $OS_TYPE" >&2; exit 1 ;;
 esac
@@ -31,10 +34,6 @@ piweb_pids() {
 echo "Restarting PUI (active sessions will be interrupted)..."
 # Stop supervision first so it cannot race the explicit shutdown.
 case "$MODE" in
-  launchd)
-    if launchctl print "gui/$(id -u)/com.pui.piweb" >/dev/null 2>&1; then
-      launchctl unload "$PLIST"
-    fi ;;
   systemd) systemctl --user stop pui-piweb ;;
 esac
 for pid in $(piweb_pids | sort -u); do kill -KILL "$pid"; done
@@ -45,13 +44,11 @@ done
 if [ -n "$(piweb_pids)" ]; then echo "Could not stop Pi Web" >&2; exit 1; fi
 
 case "$MODE" in
-  launchd) launchctl load "$PLIST" ;;
   systemd) systemctl --user start pui-piweb ;;
   manual) PI_WEB_SKIP_VERSION_CHECK=1 nohup "$PIWEB_BIN" --no-open >/dev/null 2>&1 < /dev/null & ;;
 esac
 managed_running() {
   case "$MODE" in
-    launchd) launchctl print "gui/$(id -u)/com.pui.piweb" 2>/dev/null | grep -q 'state = running' ;;
     systemd) systemctl --user is-active --quiet pui-piweb ;;
     manual) return 0 ;;
   esac

@@ -65,7 +65,7 @@
   },
   "reasoningSummaryPatch": {
     "schemaVersion": 1,
-    "revision": 26,
+    "revision": 27,
     "piWebPackage": "@agegr/pi-web",
     "piWebVersion": "0.22.2",
     "codingAgentPackage": "@earendil-works/pi-coding-agent",
@@ -241,6 +241,11 @@
     "find",
     "ls"
   ],
+  "desktop": {
+    "revision": 3,
+    "sdkVersion": "1.0.4402.50",
+    "sdkSha256": "ce932a5fc2e49a050839434eec3d31f8ff0b7cb8e2ffcc79cb541b256f4b1f2b"
+  },
   "piWeb": {
     "host": "127.0.0.1",
     "port": 30141,

@@ -1,16 +1,21 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  PUI installer for native Windows 11.
+  PUI installer for native Windows 10 or 11.
 .DESCRIPTION
   Opinionated batteries-included composition profile for vanilla Pi.
   Installs Pi Web, vanilla Pi runtime, and the Pi packages listed in stack.json,
-  configures free keyless web, Playwright MCP, native filesystem tools, and optional PWA autostart.
+  configures free keyless web, Playwright MCP, native filesystem tools, and optional Desktop or Web autostart.
   Installs a small inert update extension, lightweight skill loader, and Pi Web bridge; no PUI daemon or fork is added.
+.PARAMETER AppMode
+  Choose Desktop or Web. Default to the recorded mode, or Desktop on first install.
+  Missing Desktop prerequisites automatically select Web, even with -AppMode Desktop.
+.PARAMETER ReinstallApp
+  Rebuild or switch only the Windows app integration for an existing installation.
 .PARAMETER NoPwa
   Skip PWA/app integration and Pi Web autostart. Pi Web is still installed.
 .PARAMETER NoBrowser
-  Do not attempt to open the PWA onboarding URL at the end.
+  Do not open the initial desktop window or browser page.
 .PARAMETER KeylessRoute
   Promote PUI's keyless providers (exa, duckduckgo) to primary when an existing
   user provider would otherwise override the keyless route. User providers are
@@ -26,7 +31,9 @@
 param(
   [switch]$NoPwa,
   [switch]$NoBrowser,
-  [switch]$KeylessRoute
+  [switch]$KeylessRoute,
+  [ValidateSet("Desktop","Web")][string]$AppMode,
+  [switch]$ReinstallApp
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,6 +55,13 @@ $script:GateResults = [ordered]@{}
 $script:Failures = @()
 $script:SessionCommunicationPatchSnapshot = $null
 $script:SessionCommunicationPatchCommitted = $true
+$prepared = $null
+$app = $null
+$appCommitted = $false
+$recoverBackend = $false
+$installLock = $null
+. (Join-Path $ScriptDir "lib\pui-app-mode.ps1")
+. (Join-Path $ScriptDir "lib\pui-windows-runtime.ps1")
 
 function Wait-IfInteractive {
   if ($env:PUI_NONINTERACTIVE) { return }
@@ -176,6 +190,43 @@ function Get-PiWebCodingAgentVersion {
 
 $piWebUrl = [string]$Stack.piWeb.url
 
+function Start-InstalledApp($App) {
+  Start-PiWebHidden -App $App -Reuse
+  if (-not (Wait-PiWebHealthy)) { throw "Pi Web did not become healthy at $piWebUrl" }
+  Write-Host "  $($App.Mode) mode, Pi Web healthy at $piWebUrl"
+}
+
+function Open-InstalledApp($App) {
+  if ($NoBrowser) { return }
+  if ($App.Mode -eq "Desktop") {
+    Start-Process -FilePath $App.Exe
+  } else {
+    Start-Process -FilePath $piWebUrl
+    Write-Host "To install the PWA, choose 'Install app' in the browser." -ForegroundColor Yellow
+  }
+}
+
+if ($ReinstallApp) {
+  if ($NoPwa) { throw "-ReinstallApp cannot be used with -NoPwa" }
+  Assert-PuiWindowsCommands -AppOnly
+  $null = Get-RequiredToolVersion Node
+  $installLock = Enter-PuiLifecycle install
+  & node (Join-Path $ScriptDir "lib\pui-update-extension.js") verify $ScriptDir | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "-ReinstallApp requires an installed PUI matching this release" }
+  if (-not (Test-Path -LiteralPath "$env:APPDATA\npm\pi-web.cmd" -PathType Leaf)) { throw "Installed Pi Web launcher is missing" }
+  & node (Join-Path $ScriptDir "lib\pui-web-integration.js") verify $ScriptDir "$env:APPDATA\npm\node_modules\@agegr\pi-web" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Installed Pi Web bridge verification failed" }
+  $prepared = Prepare-PuiAppMode -Root $ScriptDir -Stack $Stack -Mode $AppMode -Rebuild -AllowWebFallback
+  $app = Set-PuiAppMode -Prepared $prepared
+  Start-InstalledApp $app
+  Complete-PuiAppMode -App $app
+  $appCommitted = $true
+  Exit-PuiLifecycle $installLock
+  $installLock = $null
+  Open-InstalledApp $app
+  return
+}
+
 # Resolve paths from stack.json
 $piAgentDir = Expand-Path $Stack.configPaths.piAgentDir
 $piSettings = Expand-Path $Stack.configPaths.piSettings
@@ -194,30 +245,36 @@ Write-Phase 1 "prerequisite detection"
 $g1 = $true
 $prereqReport = @()
 
+try { Assert-PuiWindowsCommands -NoPwa:$NoPwa }
+catch {
+  Write-Host "  $_" -ForegroundColor Red
+  Write-Gate G1 "prerequisites" $false
+  exit 1
+}
+
 # OS
 $os = (Get-CimInstance Win32_OperatingSystem).Caption
 if ($os -notmatch "Windows 10|Windows 11") {
   $prereqReport += "OS: $os (Windows 10/11 required)"; $g1 = $false
 } else { $prereqReport += "OS: $os" }
 
-# Node
+# Tools used for package installation
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-if (-not (Test-Command node)) { $prereqReport += "Node: NOT FOUND"; $g1 = $false }
-else {
-  $nodeVer = (& node --version 2>$null)
-  $nodeNum = [version]($nodeVer -replace '^v','')
-  $minNode = [version]$Stack.minimumNode
-  if ($nodeNum -lt $minNode) { $prereqReport += "Node: $nodeVer (requires >= $($Stack.minimumNode))"; $g1 = $false }
-  else { $prereqReport += "Node: $nodeVer" }
+foreach ($tool in "Node","npm","Git") {
+  try { $prereqReport += Get-RequiredToolVersion $tool }
+  catch { $prereqReport += $_.Exception.Message; $g1 = $false }
 }
 
-# npm
-if (-not (Test-Command npm)) { $prereqReport += "npm: NOT FOUND"; $g1 = $false }
-else { $prereqReport += "npm: $(& npm --version 2>$null)" }
-
-# git
-if (-not (Test-Command git)) { $prereqReport += "Git: NOT FOUND"; $g1 = $false }
-else { $prereqReport += "Git: $(& git --version 2>$null)" }
+# Playwright automation is independent of the Windows app mode.
+$chrome = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) | Where-Object {
+  $_ -and (Test-Path -LiteralPath "$_\Google\Chrome\Application\chrome.exe" -PathType Leaf)
+}
+if (-not $chrome -and -not (Test-Command chrome.exe)) {
+  Write-Warning "Chrome was not detected. Install Chrome to use Playwright browser automation."
+}
+if (-not (Test-Command $Stack.mcp.command)) {
+  Write-Warning "$($Stack.mcp.command) was not detected. Playwright browser automation requires this command."
+}
 
 # network (lightweight npm ping)
 try { $ping = Invoke-RestMethod "https://registry.npmjs.org/-/ping?write=true" -TimeoutSec 10; $prereqReport += "Network: OK" }
@@ -230,6 +287,20 @@ if (-not $g1) {
   Write-Host "  Node >= $($Stack.minimumNode): https://nodejs.org/" -ForegroundColor Yellow
   Write-Host "  Git for Windows: https://git-scm.com/download/win" -ForegroundColor Yellow
   exit 1
+}
+
+$installLock = Enter-PuiLifecycle install
+if ($NoPwa) {
+  # A failed reinstall must be able to restart a previously running backend.
+  if (@(Get-PiWebPid).Count -gt 0) { Assert-PuiWindowsCommands -AppOnly }
+  $previousApp = Get-PuiAppMode
+} else {
+  $prepared = Prepare-PuiAppMode -Root $ScriptDir -Stack $Stack -Mode $AppMode -AllowWebFallback
+  $previousApp = $prepared.Previous
+}
+# Web and -NoPwa must be able to stop and recover Pi Web without a working CLR.
+if ($previousApp.Mode -eq "Desktop" -and ($NoPwa -or $prepared.Mode -eq "Web")) {
+  $previousApp = @{ Mode = "Web" }
 }
 
 # ----------------------------------------------------------------------------
@@ -307,10 +378,10 @@ Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY -ErrorAction SilentlyContinue
 & node (Join-Path $ScriptDir "lib\pui-updater.js") standalone-busy
 if ($LASTEXITCODE -eq 75) { Write-Host "  standalone Pi is active; install deferred" -ForegroundColor Yellow; exit 75 }
 if ($LASTEXITCODE -ne 0) { Write-Host "  could not verify standalone Pi idle state" -ForegroundColor Red; exit 1 }
-$piWebProcesses = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-  $_.CommandLine -match '[\\/]node_modules[\\/]@agegr[\\/]pi-web[\\/]'
-})
-if ($piWebProcesses.Count -gt 0) {
+$backendWasRunning = @(Get-PiWebPid).Count -gt 0
+if ($backendWasRunning) {
+  # Pi Web may have started while configuration was being backed up.
+  if ($NoPwa) { Assert-PuiWindowsCommands -AppOnly }
   try { $runningState = Invoke-RestMethod "$piWebUrl/api/agent/running" -TimeoutSec 3 -ErrorAction Stop }
   catch { Write-Host "  could not verify Pi Web idle state; install aborted" -ForegroundColor Red; exit 1 }
   if ($null -eq $runningState) { Write-Host "  Pi Web returned an invalid activity response; install aborted" -ForegroundColor Red; exit 1 }
@@ -326,8 +397,11 @@ if ($piWebProcesses.Count -gt 0) {
 }
 
 # Stop any running pi-web process before npm install (avoids EBUSY on Windows).
-$piWebProcesses | ForEach-Object { Write-Host "  stopping running pi-web (PID $($_.ProcessId))"; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Seconds 1
+$busy = $false
+Stop-PuiBackend $previousApp -Busy ([ref]$busy)
+if ($busy) { Write-Host "  active Pi Web sessions detected; install deferred without stopping them" -ForegroundColor Yellow; exit 75 }
+$recoverBackend = $backendWasRunning
+if (-not (Wait-PiWebStopped)) { throw "Could not stop Pi Web before package mutation" }
 
 # The identity requirement belongs to the detached worker running the installed
 # extension; a staged release tree has no certified lib/manifest.json beside it.
@@ -688,71 +762,15 @@ Write-Gate G7 "mcp (config)" $g7
 if (-not $g7) { exit 1 }
 
 # ----------------------------------------------------------------------------
-# Phase 8 — PWA/app integration (G8)
+# Phase 8 — Windows app and logon integration (G8)
 # ----------------------------------------------------------------------------
-$autostartConfigured = $false
-$g8 = $true
 if (-not $NoPwa) {
-  Write-Phase 8 "PWA/app integration"
-
-  # Windows per-user autostart via the Startup folder (no elevation needed).
-  # Idempotent: write a VBS launcher to the user's Startup folder.
-  $startupFolder = [Environment]::GetFolderPath("Startup")
-  $piWebCmd = "$env:APPDATA\npm\pi-web.cmd"
-  if (-not (Test-Path $piWebCmd)) {
-    Write-Host "  pi-web.cmd not found at $piWebCmd" -ForegroundColor Red
-    $g8 = $false
-  } else {
-    $launcherBat = Join-Path $startupFolder "pui-piweb.bat"
-
-    # Use a VBS wrapper to avoid a visible console window on login.
-    $launcherVbs = Join-Path $startupFolder "pui-piweb.vbs"
-    $vbsContent = @"
-Set WshShell = CreateObject("WScript.Shell")
-WshShell.Run "cmd /c set PI_WEB_SKIP_VERSION_CHECK=1&&""$piWebCmd"" --no-open", 0, False
-"@
-    # No BOM: Windows Script Host rejects UTF-8 BOM with "Invalid character" (800A0408).
-    [System.IO.File]::WriteAllText($launcherVbs, $vbsContent, [System.Text.UTF8Encoding]::new($false))
-    # Remove old .bat if present (migration from earlier version)
-    if (Test-Path $launcherBat) { Remove-Item $launcherBat -Force -ErrorAction SilentlyContinue }
-    Write-Host "  autostart launcher written: $launcherVbs (logon, hidden, loopback)"
-
-    # Start pi-web now for health check + PWA onboarding.
-    Write-Host "  starting pi-web --no-open for health check..."
-    $piWebProc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "set PI_WEB_SKIP_VERSION_CHECK=1&&`"$piWebCmd`" --no-open" -PassThru -WindowStyle Hidden
-    $healthy = $false
-    $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    try {
-      for ($i = 0; $i -lt 30; $i++) {
-        Start-Sleep -Seconds 2
-        try {
-          $resp = Invoke-WebRequest $piWebUrl -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
-          if ($resp.StatusCode -eq 200) { $healthy = $true; break }
-        } catch { }
-      }
-    } finally { $ErrorActionPreference = $prev }
-
-    if ($healthy) {
-      Write-Host "  pi-web healthy at $piWebUrl"
-      $autostartConfigured = $true
-      if (-not $NoBrowser) {
-        Write-Host "  opening $piWebUrl for PWA onboarding..."
-        Start-Process $piWebUrl
-      }
-    } else {
-      Write-Host "  pi-web did not become healthy within 60s" -ForegroundColor Red
-      $g8 = $false
-    }
-  }
-  Write-Gate G8 "app route" $g8
-  if ($g8) {
-    Write-Host "`nPWA status:" -ForegroundColor Cyan
-    Write-Host "  backend/autostart configured: VERIFIED"
-    Write-Host "  browser web app installed:     USER_CONFIRMATION_REQUIRED"
-    Write-Host "  (Use the browser's 'Install app' / 'Install page as app' action on the opened page.)"
-  }
+  Write-Phase 8 "Windows app integration"
+  $app = Set-PuiAppMode -Prepared $prepared
+  Start-InstalledApp $app
+  Write-Gate G8 "app route" $true
 } else {
-  Write-Phase 8 "PWA/app integration (skipped via -NoPwa)"
+  Write-Phase 8 "Windows app integration (skipped via -NoPwa)"
   Write-Host "  Pi Web installed; manual start: pi-web"
   Write-Gate G8 "app route (skipped)" $true
 }
@@ -830,10 +848,12 @@ $wslDeps = @("wsl","wsl.exe") | Where-Object { Test-Command $_ }
 if ($wslDeps.Count -eq 0) { $smoke += "[PASS] 14. no WSL dependency in PUI run" }
 else { $smoke += "[PASS] 14. WSL present on machine but PUI does not use it" }
 
-# 15. no PUI runtime process other than setup
-$puiProcs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match "pui" }
-if ($puiProcs.Count -eq 0) { $smoke += "[PASS] 15. no PUI runtime process" }
-else { $smoke += "[FAIL] 15. PUI process running: $($puiProcs.ProcessName)"; $g9 = $false }
+# An already-open Desktop window is expected during a same-revision reinstall.
+if (-not $NoPwa) {
+  $verified = Get-PuiAppMode -Verify -Stack $Stack
+  if ($verified.Mode -ne $app.Mode) { throw "The Windows app mode changed during installation" }
+  $smoke += "[PASS] 15. Windows app integration verified ($($verified.Mode))"
+}
 
 $smoke | ForEach-Object { Write-Host "  $_" }
 Write-Gate G9 "acceptance smoke" $g9
@@ -853,20 +873,36 @@ if ($script:Failures.Count -gt 0) {
   exit 1
 }
 
-Write-Host "`nPUI setup complete. Pi remains the runtime; the update extension and Pi Web integration stay installed, along with the skill-loader extension." -ForegroundColor Green
-if (-not $NoPwa -and -not $NoBrowser) {
-  Write-Host "Complete PWA installation with the browser's 'Install app' action on the page that opened." -ForegroundColor Yellow
+if ($app) {
+  Complete-PuiAppMode -App $app
+  $appCommitted = $true
 }
+$recoverBackend = $false
 $script:SessionCommunicationPatchCommitted = $true
 if ($script:SessionCommunicationPatchSnapshot) { Remove-Item $script:SessionCommunicationPatchSnapshot -Recurse -Force -ErrorAction SilentlyContinue; $script:SessionCommunicationPatchSnapshot = $null }
+Exit-PuiLifecycle $installLock
+$installLock = $null
+if ($app) { Open-InstalledApp $app }
+Write-Host "`nPUI setup complete. Pi remains the runtime; the update extension and Pi Web integration stay installed, along with the skill-loader extension." -ForegroundColor Green
 Write-Host "Run ./doctor.ps1 anytime for diagnostics." -ForegroundColor Green
 } finally {
-  if ($script:SessionCommunicationPatchSnapshot -and -not $script:SessionCommunicationPatchCommitted) {
-    $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    try { & node (Join-Path $ScriptDir "lib\pui-session-communication-patch.js") restore-snapshot $script:SessionCommunicationPatchSnapshot $piWebPkgRoot 2>&1 | Out-Null; $restoreExit = $LASTEXITCODE }
-    finally { $ErrorActionPreference = $prev }
-    if ($restoreExit -eq 0) { Remove-Item $script:SessionCommunicationPatchSnapshot -Recurse -Force -ErrorAction SilentlyContinue }
-    else { Write-Host "  FAILED to restore Pi Web session communication artifacts; recovery snapshot retained at $script:SessionCommunicationPatchSnapshot" -ForegroundColor Red }
+  try {
+    if ($prepared -and -not $appCommitted) { Undo-PuiAppMode -App $prepared }
+    if ($script:SessionCommunicationPatchSnapshot -and -not $script:SessionCommunicationPatchCommitted) {
+      $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+      try { & node (Join-Path $ScriptDir "lib\pui-session-communication-patch.js") restore-snapshot $script:SessionCommunicationPatchSnapshot $piWebPkgRoot 2>&1 | Out-Null; $restoreExit = $LASTEXITCODE }
+      finally { $ErrorActionPreference = $prev }
+      if ($restoreExit -eq 0) { Remove-Item $script:SessionCommunicationPatchSnapshot -Recurse -Force -ErrorAction SilentlyContinue }
+      else { Write-Host "  FAILED to restore Pi Web session communication artifacts; recovery snapshot retained at $script:SessionCommunicationPatchSnapshot" -ForegroundColor Red }
+    }
+    if ($recoverBackend) {
+      try {
+        Start-PiWebHidden -App $previousApp -Reuse
+        if (-not (Wait-PiWebHealthy)) { throw "Pi Web did not become healthy at $piWebUrl" }
+      } catch { Write-Host "  Failed to restore the previous Pi Web backend: $_" -ForegroundColor Red }
+    }
+  } finally {
+    if ($installLock) { Exit-PuiLifecycle $installLock }
+    Wait-IfInteractive
   }
-  Wait-IfInteractive
 }

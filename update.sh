@@ -10,7 +10,17 @@ if [ "${1:-}" != "--apply-staged" ] && [ "${PUI_APPLY_STAGED:-}" != "1" ]; then
 fi
 if [ "${1:-}" = "--apply-staged" ]; then shift; fi
 unset PUI_REQUIRE_INSTALLED_IDENTITY
+MAC_LOCK=""
+MAC_APP_ID=""
+MAC_APP="$SCRIPT_DIR/lib/pui-mac-app-mode.js"
+release_mac_lock() {
+  if [ -n "$MAC_LOCK" ]; then
+    node "$MAC_APP" unlock "$MAC_LOCK" "$$"
+    MAC_LOCK=""
+  fi
+}
 reject_preflight() {
+  if [ -n "$MAC_LOCK" ]; then release_mac_lock; fi
   if [ "${PUI_CAN_DEFER_IDLE:-}" = 1 ]; then
     echo "PUI update aborted before mutation" >&2
     exit 76
@@ -74,6 +84,15 @@ case "$OS_TYPE" in
   *) echo "Unsupported OS: $OS_TYPE"; exit 1 ;;
 esac
 
+if [ "$OS_NAME" = "macOS" ]; then
+  MIN_NODE="$(jget minimumNode)"
+  node -e 'process.exit(require(process.argv[1]).compareVersions(process.versions.node, process.argv[2]) < 0 ? 1 : 0)' \
+    "$SCRIPT_DIR/lib/pui-release.js" "$MIN_NODE" || { echo "Node >= $MIN_NODE required" >&2; exit 1; }
+  for tool in npm git; do
+    "$tool" --version >/dev/null || { echo "Update prerequisite failed: $tool" >&2; exit 1; }
+  done
+  MAC_LOCK="$(node "$MAC_APP" lock update "$$" "$PPID")"
+fi
 PLIST_LABEL="com.pui.piweb"
 PLIST="$HOME/Library/LaunchAgents/${PLIST_LABEL}.plist"
 SERVICE_NAME="pui-piweb"
@@ -220,7 +239,7 @@ if ! node "$WEB_ACCESS_PATCH" snapshot "$WEB_ACCESS_SNAPSHOT" >/dev/null 2>&1; t
   exit 1
 fi
 restore_background_patch_on_exit() {
-  status="${1:-$?}"
+  local status="$2"
   trap - EXIT
   snapshot_resolved=0
   if [ "$BACKGROUND_PATCH_COMMITTED" -eq 0 ]; then
@@ -322,6 +341,13 @@ restore_background_patch_on_exit() {
     fi
   fi
   if [ "$session_title_resolved" -eq 1 ]; then rm -rf -- "$SESSION_TITLE_SNAPSHOT"; fi
+  # Only a direct Mac apply owns the restart. A borrowed worker still has to
+  # restore the certified composition after this script hands control back.
+  if [ "$OS_NAME" = macOS ] && [ "$MAC_LOCK" != borrowed ] && [ "$1" -ne 0 ] && [ "$status" -eq 0 ]; then
+    recover_piweb_service || status=1
+  fi
+  release_mac_lock
+  if [ "$status" -eq 0 ]; then exit "$1"; fi
   exit "$status"
 }
 # Any abort between stopping Pi Web and the restart below would otherwise leave
@@ -332,21 +358,13 @@ recover_piweb_service() {
   [ "$PIWEB_HEALTHY" -eq 1 ] && return 0
   [ "$PIWEB_RECOVERY_ATTEMPTED" -eq 0 ] || return 0
   PIWEB_RECOVERY_ATTEMPTED=1
-  if curl -sf --max-time 5 "$PIWEB_URL" >/dev/null 2>&1; then
+  if [ "$OS_NAME" = "macOS" ]; then
+    node "$SCRIPT_DIR/lib/pui-updater.js" recover-mac || return 1
+  elif curl -sf --max-time 5 "$PIWEB_URL" >/dev/null 2>&1; then
     PIWEB_HEALTHY=1
     return 0
-  fi
-  echo "  restoring Pi Web after it was stopped for the update..." >&2
-  if [ "$AUTOSTART_CONFIGURED" -eq 1 ]; then
-    if [ "$OS_NAME" = "macOS" ]; then
-      if launchctl print "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1; then
-        launchctl kickstart -k "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1 || true
-      else
-        launchctl load "$PLIST" >/dev/null 2>&1 || { echo "  could not reload LaunchAgent $PLIST_LABEL" >&2; return 1; }
-      fi
-    else
-      systemctl --user start "$SERVICE_NAME" >/dev/null 2>&1 || { echo "  could not start $SERVICE_NAME" >&2; return 1; }
-    fi
+  elif [ "$AUTOSTART_CONFIGURED" -eq 1 ]; then
+    systemctl --user start "$SERVICE_NAME" >/dev/null 2>&1 || { echo "  could not start $SERVICE_NAME" >&2; return 1; }
   else
     PIWEB_RECOVERY_BIN="$(command -v pi-web 2>/dev/null || true)"
     if [ -z "$PIWEB_RECOVERY_BIN" ]; then
@@ -369,15 +387,59 @@ recover_piweb_service() {
 
 finish_update_on_exit() {
   exit_status=$?
+  local restore_status=0
   trap - EXIT
+  if [ -n "$MAC_APP_ID" ]; then
+    if [ "$MAC_STARTED" = 1 ]; then
+      # A session can start during validation. Returning now would also let
+      # the outer worker restore packages underneath the active server.
+      if ! node "$SCRIPT_DIR/lib/pui-updater.js" stop-mac --idle; then
+        echo "  waiting for verified idle Pi Web shutdown before rollback; finish active work or resolve the reported service conflict" >&2
+        # The synchronous parent cannot relay stderr until we exit. Report
+        # persistent trouble once, without ending the transaction or letting
+        # the parent replay snapshots under a potentially active server.
+        local retries=0
+        while :; do
+          sleep 2
+          if node "$SCRIPT_DIR/lib/pui-updater.js" stop-mac --idle 2>/dev/null; then break; fi
+          retries=$((retries+1))
+          if [ "$retries" -eq 2 ] && [ "${MAC_LOCK:-}" = borrowed ]; then
+            node -e '
+              const fs = require("node:fs");
+              const updater = require(process.argv[1]);
+              const lock = JSON.parse(fs.readFileSync(updater.LOCK_FILE, "utf8"));
+              const status = JSON.parse(fs.readFileSync(updater.STATUS_FILE, "utf8"));
+              if (lock.pid !== Number(process.argv[2]) || !lock.id || lock.id !== status.id ||
+                  status.result || !["installing", "restoring"].includes(status.phase)) process.exit(1);
+              const error = "Rollback paused until Pi Web stops safely. Finish active work. If this persists, run ./doctor.sh and resolve any Pi Web or LaunchAgent conflict. PUI will retry automatically.";
+              updater.writeStatus({ ...status, error });
+              fs.appendFileSync(updater.UPDATE_LOG_FILE, error + "\n");
+            ' "$SCRIPT_DIR/lib/pui-updater.js" "$PPID" || echo "  could not publish rollback wait status" >&2
+          fi
+        done
+      fi
+      PIWEB_HEALTHY=0
+      PIWEB_RECOVERY_ATTEMPTED=0
+    fi
+    node "$MAC_APP" undo "$MAC_APP_ID" || restore_status=1
+  fi
   if [ "$PACKAGES_MUTATED" -eq 0 ]; then
     # No package mutation yet. Replaying snapshots could interrupt live sessions.
     for snapshot in "$WEB_ACCESS_SNAPSHOT" "$PACKAGE_SNAPSHOT" "$BACKGROUND_SNAPSHOT" "$SUBAGENTS_SNAPSHOT" "$REASONING_SNAPSHOT" "$SKILL_LOADER_SNAPSHOT" "$SESSION_TITLE_SNAPSHOT" "$SESSION_COMMUNICATION_SNAPSHOT" "$MODEL_CATALOG_SNAPSHOT" "$MODEL_POLICY_SNAPSHOT" "$SESSION_COMMUNICATION_PATCH_SNAPSHOT"; do
       if [ -n "$snapshot" ]; then rm -rf -- "$snapshot"; fi
     done
-    if [ "$DEFERRED_IDLE" -eq 1 ]; then exit 75; fi
+    if [ "$DEFERRED_IDLE" -eq 1 ]; then
+      if [ -n "$MAC_LOCK" ]; then release_mac_lock; fi
+      exit 75
+    fi
     if [ "$STOP_PHASE" -eq 0 ]; then reject_preflight; fi
-    recover_piweb_service || exit 1
+    if [ "$restore_status" -ne 0 ]; then release_mac_lock; exit 1; fi
+    # A deferrable preflight exits without parent rollback. Other borrowed
+    # checkpoints must leave the server stopped for the parent to restore.
+    if [ "$MAC_LOCK" != borrowed ] || [ "${PUI_CAN_DEFER_IDLE:-}" = 1 ]; then
+      recover_piweb_service || { release_mac_lock; exit 1; }
+    fi
+    release_mac_lock
     if [ "${PUI_CAN_DEFER_IDLE:-}" = 1 ]; then reject_preflight; fi
     exit "$exit_status"
   fi
@@ -386,11 +448,11 @@ finish_update_on_exit() {
       rm -rf -- "$PACKAGE_SNAPSHOT"
     else
       echo "  FAILED to restore package artifacts. Recovery snapshot retained at $PACKAGE_SNAPSHOT" >&2
-      exit_status=1
+      restore_status=1
     fi
   fi
-  if ! recover_piweb_service; then exit_status=1; fi
-  restore_background_patch_on_exit "$exit_status"
+  if [ "$OS_NAME" != macOS ] && ! recover_piweb_service; then restore_status=1; fi
+  restore_background_patch_on_exit "$exit_status" "$restore_status"
 }
 PACKAGE_SNAPSHOT=""
 DEFERRED_IDLE=0
@@ -399,6 +461,8 @@ PACKAGES_MUTATED=0
 trap finish_update_on_exit EXIT
 package_dir="$(mktemp -d "${TMPDIR:-/tmp}/pui-packages.XXXXXX")"
 PACKAGE_SNAPSHOT="$package_dir"
+MAC_STARTED=0
+if [ "$OS_NAME" = "macOS" ]; then MAC_APP_ID="$(node "$MAC_APP" prepare update auto)"; fi
 
 back_up_config() {
   local f="$1" BK
@@ -464,18 +528,19 @@ STOP_PHASE=1
 # Stop the configured service manager before killing any leftover process so
 # restart-on-failure cannot race the global package update.
 while :; do
-  if [ "$OS_NAME" = "macOS" ] && [ -f "$PLIST" ]; then
-    AUTOSTART_CONFIGURED=1
-    PIWEB_STOPPED=1
-    if launchctl print "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1; then
-      launchctl unload "$PLIST" 2>/dev/null || { echo "  failed to stop LaunchAgent $PLIST_LABEL" >&2; exit 1; }
-    fi
+  if [ "$OS_NAME" = "macOS" ]; then
+    MAC_DISABLED="$(node "$SCRIPT_DIR/lib/pui-updater.js" mac-disabled)"
+    if [ -f "$PLIST" ] && [ "$MAC_DISABLED" = no ]; then AUTOSTART_CONFIGURED=1; fi
+    WAS_RUNNING=0
+    if [ "$AUTOSTART_CONFIGURED" = 1 ] || piweb_running; then WAS_RUNNING=1; fi
+    node "$SCRIPT_DIR/lib/pui-updater.js" stop-mac --idle
+    if [ "$WAS_RUNNING" = 1 ]; then PIWEB_STOPPED=1; fi
   elif [ "$OS_NAME" = "Linux" ] && systemctl --user is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
     AUTOSTART_CONFIGURED=1
     PIWEB_STOPPED=1
     systemctl --user stop "$SERVICE_NAME" 2>/dev/null || { echo "  failed to stop $SERVICE_NAME" >&2; exit 1; }
   fi
-  if piweb_running; then
+  if [ "$OS_NAME" = "Linux" ] && piweb_running; then
     PIWEB_STOPPED=1
     stop_piweb_processes
   fi
@@ -701,45 +766,27 @@ pui_fail extension-replacement
 echo "  refreshing model catalogs..."
 if ! run_pi_bounded update --models; then echo "  model catalog refresh failed" >&2; exit 1; fi
 
-# Restart Pi Web only through the configured service manager. Refresh the
-# definition so both managers inherit the active Node/Pi Web bin directory.
+# Refresh managed login definitions with the active Node/Pi Web bin directory.
 PIWEB_BIN="$(command -v pi-web 2>/dev/null || true)"
-if [ "$AUTOSTART_CONFIGURED" -eq 1 ] && [ -z "$PIWEB_BIN" ]; then
+if { [ "$OS_NAME" = "macOS" ] || [ "$AUTOSTART_CONFIGURED" -eq 1 ]; } && [ -z "$PIWEB_BIN" ]; then
   echo "  pi-web not found after update" >&2
   exit 1
 fi
 
+if [ "$OS_NAME" = "macOS" ]; then
+  APP_MODE="$(node "$MAC_APP" apply "$MAC_APP_ID" "$PIWEB_BIN")"
+  echo "  App mode: $APP_MODE"
+  # Even a legacy outer worker needs a healthy bridge at handoff. It cannot
+  # distinguish a disabled LaunchAgent from an enabled one by plist alone.
+  if [ "$AUTOSTART_CONFIGURED" -eq 1 ]; then echo "  restarting LaunchAgent $PLIST_LABEL..."; fi
+  MAC_STARTED=1
+  node "$SCRIPT_DIR/lib/pui-updater.js" start-mac
+  PIWEB_HEALTHY=1
+fi
+
 if [ "$AUTOSTART_CONFIGURED" -eq 1 ]; then
-  PIWEB_PATH="$(dirname "$PIWEB_BIN"):${PATH:-/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
-  if [ "$OS_NAME" = "macOS" ]; then
-    echo "  restarting LaunchAgent $PLIST_LABEL..."
-    cat > "$PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$PLIST_LABEL</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$PIWEB_BIN</string>
-    <string>--no-open</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PI_WEB_SKIP_VERSION_CHECK</key><string>1</string>
-    <key>PATH</key><string>$PIWEB_PATH</string>
-  </dict>
-</dict>
-</plist>
-EOF
-    launchctl load "$PLIST" 2>/dev/null || { echo "  failed to load LaunchAgent $PLIST_LABEL" >&2; exit 1; }
-  else
+  if [ "$OS_NAME" = "Linux" ]; then
+    PIWEB_PATH="$(dirname "$PIWEB_BIN"):${PATH:-/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
     SERVICE_DIR="$HOME/.config/systemd/user"
     SERVICE_FILE="$SERVICE_DIR/${SERVICE_NAME}.service"
     echo "  restarting systemd user service $SERVICE_NAME..."
@@ -782,7 +829,7 @@ EOF
   fi
   PIWEB_HEALTHY=1
   echo "  managed pi-web service is running and healthy at $PIWEB_URL"
-else
+elif [ "$OS_NAME" = "Linux" ]; then
   if [ "$PIWEB_STOPPED" -eq 1 ]; then
     # Pi Web ran without a PUI service manager; put it back the same way.
     if ! recover_piweb_service; then
@@ -796,6 +843,9 @@ fi
 
 echo
 echo "=== running smoke suite ==="
+if [ "$OS_NAME" = "macOS" ]; then
+  node "$SCRIPT_DIR/lib/pui-updater.js" mac-health
+fi
 pui_fail restart-health
 set +e
 bash "$SCRIPT_DIR/doctor.sh"
@@ -1004,6 +1054,10 @@ else
   done
   [ -f "$SESSION_COMMUNICATION_PATCH_GUARD_READY" ] || { echo "  Pi Web session communication rollback guard did not become ready" >&2; exit 1; }
   SESSION_COMMUNICATION_PATCH_COMMITTED=1
+fi
+if [ -n "$MAC_APP_ID" ]; then
+  node "$MAC_APP" commit "$MAC_APP_ID"
+  MAC_APP_ID=""
 fi
 echo
 echo "Update complete: all doctor checks passed."

@@ -12,6 +12,7 @@ const {
   finalizeIntegration,
   removeIntegration,
   verifyIntegration,
+  patchIndex,
   patchRoute,
 } = require(path.join(repoRoot, "lib", "pui-web-integration.js"));
 
@@ -317,7 +318,7 @@ function response(body, ok = true) {
   return { ok, json: async () => body };
 }
 
-function appHarness(fetchImpl) {
+function appHarness(fetchImpl, { windows = false, mac = false, src, confirm = () => true } = {}) {
   class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.dataset = {}; this.style = {}; this.removed = false; this._text = ""; }
     set textContent(value) { this._text = String(value); this.children = []; }
@@ -326,18 +327,19 @@ function appHarness(fetchImpl) {
     appendChild(child) { if (child instanceof Element) child.parent = this; this.children.push(child); return child; }
     replaceChildren(...children) { this._text = ""; this.children = []; this.append(...children); }
     addEventListener(name, listener) { this.listeners[name] = listener; }
-    setAttribute() {}
+    setAttribute(name, value) { this[name] = value; }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); this.removed = true; }
     async click() { return this.listeners.click?.(); }
   }
   const body = new Element("body");
   let reloads = 0;
   const context = {
-    document: { readyState: "complete", body, createElement: (tag) => new Element(tag) },
+    URL,
+    document: { readyState: "complete", body, currentScript: { src, dataset: windows ? { puiWindows: "true" } : mac ? { puiMac: "true" } : {} }, createElement: (tag) => new Element(tag) },
     fetch: fetchImpl,
     localStorage: { getItem: () => null, setItem: () => {} },
     location: { reload: () => { reloads += 1; } },
-    confirm: () => true,
+    confirm,
     setTimeout: (callback) => { setImmediate(callback); return 1; },
     console,
   };
@@ -621,6 +623,772 @@ test("patched app-update route exposes a PUT restart action", () => {
   assert.match(patched, /f\.restart\(\)/);
 });
 
+function windowsBridge(t, platform = "win32") {
+  const { bridgePath, extensionRoot, lockFile, statusFile } = bridgeStatusFixture(t);
+  const updater = require(path.join(extensionRoot, "updater.js"));
+  updater.piWebBusy = async () => false;
+  updater.quitPiWeb = () => ({ accepted: true, pid: 456 });
+  updater.chooseStableUpdate = () => "1.0.5";
+  updater.spawnDetached = () => process.pid;
+  const mod = { exports: {} };
+  vm.compileFunction(fs.readFileSync(bridgePath, "utf8"), ["module", "require", "process"])(
+    mod, require, { platform, env: process.env, kill: process.kill },
+  );
+  return { bridge: mod.exports, extensionRoot, lockFile, statusFile, updater };
+}
+
+test("Windows Quit challenges active work without side effects and serializes all launches", async (t) => {
+  const { bridge, updater, statusFile } = windowsBridge(t);
+  let launches = 0;
+  updater.piWebBusy = async () => true;
+  updater.quitPiWeb = (confirmed) => {
+    assert.equal(confirmed, true);
+    const status = JSON.parse(fs.readFileSync(statusFile));
+    assert.equal(status.phase, "quitting");
+    assert.equal(status.result, null);
+    assert.ok(Number.isFinite(status.at));
+    launches++;
+    return { accepted: true, pid: 456 };
+  };
+  for (const confirmation of [false, "true", null]) {
+    assert.equal((await bridge.quit(confirmation)).requiresConfirmation, true);
+    assert.equal(fs.existsSync(statusFile), false);
+    assert.equal(launches, 0);
+  }
+  assert.equal((await bridge.quit(true)).pid, 456);
+  assert.equal((await bridge.getUpdate()).phase, "quitting");
+  bridge.acknowledge();
+  assert.throws(() => bridge.restart(), /already in progress/);
+  await assert.rejects(bridge.quit(true), /already in progress/);
+  await assert.rejects(bridge.startUpdate("1.0.5"), /already in progress/);
+  assert.equal(launches, 1);
+  updater.writeStatus({ phase: "complete", result: "quit" });
+  assert.equal((await bridge.getUpdate()).latestVersion, "1.0.5");
+  assert.equal(fs.existsSync(statusFile), false);
+});
+
+test("Quit fails closed on activity errors, competing workers, and changed installed bytes", async (t) => {
+  const { bridge, updater, extensionRoot, statusFile, lockFile } = windowsBridge(t);
+  updater.piWebBusy = async () => { throw new Error("invalid activity"); };
+  await assert.rejects(bridge.quit(false), /invalid activity/);
+  updater.piWebBusy = async () => {
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, id: "staging" }));
+    return false;
+  };
+  await assert.rejects(bridge.quit(false), /already in progress/);
+  assert.throws(() => bridge.restart(), /already in progress/);
+  fs.unlinkSync(lockFile);
+  updater.piWebBusy = async () => {
+    fs.appendFileSync(path.join(extensionRoot, "updater.js"), "// drift");
+    return false;
+  };
+  await assert.rejects(bridge.quit(false), /hash mismatch/);
+  await assert.rejects(bridge.quit(true), /hash mismatch/);
+  assert.equal(fs.existsSync(statusFile), false);
+});
+
+test("an accepted Windows update blocks restart and Quit even before its worker publishes a lock", async (t) => {
+  const { bridge, lockFile } = windowsBridge(t);
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: 2147483647, id: "stale" }));
+  assert.equal((await bridge.startUpdate("1.0.5")).accepted, true);
+  assert.throws(() => bridge.restart(), /already in progress/);
+  await assert.rejects(bridge.quit(false), /already in progress/);
+});
+
+function windowsHandlers(bridge, platform = "win32") {
+  const original = 'x={62445:(a,b,c)=>{let k="0.22.2";"registry.npmjs.org/@agegr%2Fpi-web/latest"},63033:a=>{}}';
+  const context = { require: () => bridge };
+  vm.runInNewContext(patchRoute(original, "0.22.2", platform), context);
+  const handlers = {};
+  const load = () => ({ NextResponse: { json: (body, { status = 200 } = {}) => ({ body, status }) } });
+  load.r = () => {};
+  load.d = (_, defs) => { for (const [key, get] of Object.entries(defs)) Object.defineProperty(handlers, key, { get }); };
+  context.x[62445]({}, handlers, load);
+  return handlers;
+}
+
+test("patched Windows mutations reject foreign origins and DELETE remains acknowledgment only", async (t) => {
+  const { bridge, statusFile, extensionRoot, updater } = windowsBridge(t);
+  updater.quitPiWeb = confirmed => {
+    assert.equal(confirmed, false);
+    return { accepted: true, pid: 456 };
+  };
+  const handlers = windowsHandlers(bridge);
+  const request = (origin, site = "same-origin") => ({
+    headers: new Headers({ host: "127.0.0.1:30141", ...(origin && { origin }), "sec-fetch-site": site }),
+    json: async () => ({ target: "1.0.5", confirmed: false }),
+  });
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    for (const origin of ["http://example.com", "null", "http://127.0.0.1:31111"]) {
+      assert.equal((await handlers[method](request(origin))).status, 403);
+    }
+    assert.equal((await handlers[method](request(null, "cross-site"))).status, 403);
+  }
+  assert.equal((await handlers.DELETE(request(null))).body.acknowledged, true);
+  assert.equal((await handlers.PATCH(request(null))).status, 403);
+  assert.equal(fs.existsSync(statusFile), false);
+  updater.restartPiWeb = () => { throw Object.assign(new Error("launch failed"), { detail: "internal" }); };
+  const failure = await handlers.PUT(request("http://127.0.0.1:30141"));
+  assert.equal(failure.status, 409);
+  assert.deepEqual(Object.keys(failure.body).sort(), ["error", "failureId"]);
+  assert.equal(failure.body.failureId, JSON.parse(fs.readFileSync(statusFile)).id);
+  const reply = await handlers.PATCH(request("http://127.0.0.1:30141"));
+  assert.equal(reply.status, 202);
+  assert.equal(reply.body.pid, 456);
+  fs.writeFileSync(statusFile, "invalid status");
+  let network = 0;
+  global.fetch = async () => { network++; throw new Error("network unavailable"); };
+  const probe = { nextUrl: new URL("http://127.0.0.1:30141/api/app-update?identity=1") };
+  const identity = await handlers.GET(probe);
+  assert.equal(identity.status, 200);
+  assert.deepEqual({ ...identity.body }, { currentVersion: "1.0.4" });
+  fs.unlinkSync(statusFile);
+  assert.equal((await handlers.GET(probe)).body.currentVersion, "1.0.4");
+  assert.equal(network, 0);
+  fs.appendFileSync(path.join(extensionRoot, "updater.js"), "// drift");
+  assert.equal((await handlers.GET(probe)).status, 409);
+});
+
+test("macOS includes same-origin Quit and shows shell recovery to disconnected clients", async t => {
+  assert.match(patchIndex("<body></body>", "1.5.0", "darwin"), /data-pui-mac="true"/);
+  const { bridge, updater } = windowsBridge(t, "darwin");
+  const handlers = windowsHandlers(bridge, "darwin");
+  const request = origin => ({ headers: new Headers({ host: "127.0.0.1:30141", origin }), json: async () => ({ confirmed: false }) });
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    assert.equal((await handlers[method](request("http://example.org"))).status, 403);
+  }
+  updater.piWebBusy = async () => true;
+  assert.equal((await handlers.PATCH(request("http://127.0.0.1:30141"))).body.requiresConfirmation, true);
+  updater.piWebBusy = async () => false;
+  assert.equal((await handlers.PATCH(request("http://127.0.0.1:30141"))).body.accepted, true);
+  assert.throws(() => bridge.restart(), /in progress/);
+  let quitting = false;
+  const harness = appHarness(async (_, options = {}) => {
+    if (quitting) throw new Error("offline");
+    if (options.method === "PATCH") quitting = true;
+    return response({ accepted: quitting });
+  }, { mac: true });
+  await settle();
+  const [restart, quit] = harness.body.children.filter(item => item.tag === "button");
+  assert.match(restart.className, /--left/);
+  assert.equal(quit.title, "Quit PUI");
+  await quit.click();
+  await settle();
+  assert.match(harness.body.textContent, /run bash \.\/restart\.sh/);
+  assert.doesNotMatch(harness.body.textContent, /restart\.ps1/);
+});
+
+test("the installed server platform gates Quit independently of browser platform", async (t) => {
+  const html = "<body></body>";
+  assert.match(patchIndex(html, "1.5.0", "win32"), /data-pui-windows="true"/);
+  assert.doesNotMatch(patchIndex(html, "1.5.0", "darwin"), /data-pui-windows/);
+  const route = 'x={62445:(a,b,c)=>{let k="0.22.2";"registry.npmjs.org/@agegr%2Fpi-web/latest"},63033:a=>{}}';
+  assert.doesNotMatch(patchRoute(route, "0.22.2", "linux"), /PATCH:/);
+  const { bridge } = windowsBridge(t, "linux");
+  await assert.rejects(bridge.quit(true), /Windows/);
+  const harness = appHarness(async () => response({}));
+  assert.equal(harness.body.children.some((item) => item.title === "Quit PUI"), false);
+});
+
+test("Windows Restart and Quit share placement and styling; cancelling busy Quit keeps both usable", async () => {
+  const calls = [];
+  let warning;
+  const harness = appHarness(async (_url, options = {}) => {
+    if (!options.method) return response({});
+    calls.push([options.method, JSON.parse(options.body).confirmed]);
+    return response({ requiresConfirmation: true });
+  }, { windows: true, confirm: (prompt) => { warning = prompt; return false; } });
+  await settle();
+  const [restart, quit] = harness.body.children.filter((item) => item.tag === "button");
+  assert.equal(restart.title, "Restart PUI");
+  assert.equal(restart["aria-label"], restart.title);
+  assert.equal(quit.title, "Quit PUI");
+  assert.equal(quit["aria-label"], quit.title);
+  assert.match(quit.innerHTML, /<svg.*M6 6l12 12M18 6L6 18/);
+  assert.match(quit.className, /pui-quit-button/);
+  assert.match(harness.body.textContent, /\.pui-quit-button,\s*\.pui-restart-button\s*\{/);
+  assert.match(harness.body.textContent, /\.pui-quit-button:hover:not\(:disabled\),\s*\.pui-restart-button:hover/);
+  assert.match(harness.body.textContent, /\.pui-restart-button--left\s*\{\s*right:\s*36px/);
+  assert.match(restart.className, /pui-restart-button--left/);
+  await quit.click();
+  assert.match(warning, /interrupt.*active/i);
+  assert.deepEqual(calls, [["PATCH", false]]);
+  assert.equal(restart.disabled, false);
+  assert.equal(quit.disabled, false);
+});
+
+function windowsClient(bridge, platform = "win32", version = "1.0.4") {
+  const handlers = windowsHandlers(bridge, platform);
+  const origin = "http://127.0.0.1:30141";
+  const src = new URL(patchIndex("<body></body>", version, platform).match(/src="([^"]+)"/)[1], origin).href;
+  return appHarness(async (url, options = {}) => {
+    const reply = await handlers[options.method || "GET"]({
+      nextUrl: new URL(url, origin),
+      headers: new Headers({ host: "127.0.0.1:30141", origin, ...options.headers }),
+      json: async () => JSON.parse(options.body),
+    });
+    return response(reply.body, reply.status < 400);
+  }, { windows: platform === "win32", mac: platform === "darwin", src });
+}
+
+test("macOS reload acknowledges a legacy tab's success only in the installed client and resumes discovery", async t => {
+  const { bridge, updater, statusFile } = windowsBridge(t, "darwin");
+  updater.writeStatus({ id: "legacy", target: "1.0.4", phase: "complete", result: "success" });
+  assert.equal((await bridge.getUpdate()).result, "success");
+  assert.equal(bridge.acknowledge().acknowledged, false);
+  const older = windowsClient(bridge, "darwin", "1.0.3");
+  await settle();
+  assert.ok(older.findButton("Reload PUI"));
+  assert.equal(fs.existsSync(statusFile), true);
+  const current = windowsClient(bridge, "darwin");
+  await settle();
+  assert.equal(current.findButton("Reload PUI"), null);
+  assert.equal(fs.existsSync(statusFile), false);
+  assert.ok(current.findButton("Install"));
+});
+
+test("macOS polling releases Restart and Quit when a new tab acknowledges the installed update first", async t => {
+  const { bridge, updater, statusFile } = windowsBridge(t, "darwin");
+  const update = { id: "t", target: "1.0.4" };
+  let installing = false;
+  let complete = false;
+  let deletes = 0;
+  const shared = {
+    ...bridge,
+    startUpdate() { installing = true; return { accepted: true }; },
+    getUpdate() {
+      if (complete) return bridge.getUpdate();
+      if (installing) return { ...update, phase: "installing", result: null };
+      return { currentVersion: "1.0.3", latestVersion: update.target, updateAvailable: true };
+    },
+    acknowledge(...args) { deletes++; return bridge.acknowledge(...args); },
+  };
+  const original = windowsClient(shared, "darwin", "1.0.3");
+  await settle();
+  original.findButton("Install").click();
+  await settle();
+  assert.match(original.body.textContent, /Installing/);
+  assert.equal(original.findRestart().disabled, true);
+  updater.writeStatus({ ...update, phase: "complete", result: "success" });
+  complete = true;
+  const fresh = windowsClient(shared, "darwin");
+  await settle(30);
+  assert.ok(fresh.findButton("Install"));
+  assert.equal(fs.existsSync(statusFile), false);
+  assert.match(original.body.textContent, /Pi Web reports PUI v1\.0\.4/);
+  assert.equal(original.findRestart().disabled, false);
+  assert.equal(original.body.children.find(item => item.title === "Quit PUI").disabled, false);
+  await original.findButton("Reload PUI").click();
+  assert.equal(original.reloads(), 1);
+  assert.equal(deletes, 1, "the old tab has no terminal status to acknowledge");
+});
+
+test("macOS polling releases a same-version tab after a peer acknowledges success", async t => {
+  const { bridge, updater, statusFile } = windowsBridge(t, "darwin");
+  const update = { id: "same-version", target: "1.0.4" };
+  let deletes = 0;
+  const shared = {
+    ...bridge,
+    acknowledge(...args) { deletes++; return bridge.acknowledge(...args); },
+  };
+  const polling = windowsClient({
+    ...shared,
+    getUpdate() {
+      return deletes
+        ? { currentVersion: update.target, updateAvailable: false }
+        : { ...update, phase: "verifying", result: null };
+    },
+  }, "darwin", update.target);
+  await settle();
+  assert.match(polling.body.textContent, /Verifying/);
+  assert.equal(polling.findRestart().disabled, true);
+  updater.writeStatus({ ...update, phase: "complete", result: "success" });
+  windowsClient(shared, "darwin", update.target);
+  await settle(30);
+  assert.equal(fs.existsSync(statusFile), false);
+  assert.equal(polling.findRestart().disabled, false);
+  assert.equal(polling.body.children.find(item => item.title === "Quit PUI").disabled, false);
+  assert.match(polling.body.textContent, /Pi Web reports PUI v1\.0\.4/);
+  assert.match(polling.body.textContent, /Update outcome unavailable/);
+  assert.doesNotMatch(polling.body.textContent, /PUI v1\.0\.4 installed/);
+  await polling.findButton("Reload PUI").click();
+  assert.equal(polling.reloads(), 1);
+  assert.equal(deletes, 1);
+});
+
+for (const version of ["1.0.3", "1.0.4"]) {
+  test(`Windows v${version} polling releases Restart and Quit after a peer acknowledges success`, async t => {
+    const { bridge, updater, statusFile } = windowsBridge(t);
+    const update = { id: "shared", target: "1.0.4" };
+    let deletes = 0;
+    const shared = {
+      ...bridge,
+      acknowledge(...args) { deletes++; return bridge.acknowledge(...args); },
+    };
+    const polling = windowsClient({
+      ...shared,
+      getUpdate() {
+        return deletes ? bridge.getUpdate() : { ...update, phase: "installing", result: null };
+      },
+    }, "win32", version);
+    await settle();
+    const quit = polling.body.children.find(item => item.title === "Quit PUI");
+    assert.match(polling.body.textContent, /Installing/);
+    assert.equal(polling.findRestart().disabled, true);
+    assert.equal(quit.disabled, true);
+    updater.writeStatus({ ...update, phase: "complete", result: "success" });
+    const peer = windowsClient(shared);
+    await settle();
+    await peer.findButton("Reload PUI").click();
+    await settle(30);
+    assert.equal(fs.existsSync(statusFile), false);
+    assert.equal(polling.findRestart().disabled, false);
+    assert.equal(quit.disabled, false);
+    assert.match(polling.body.textContent, /Pi Web reports PUI v1\.0\.4/);
+    assert.match(polling.body.textContent, /Update outcome unavailable/);
+    assert.doesNotMatch(polling.body.textContent, /PUI v1\.0\.4 installed/);
+    await polling.findButton("Reload PUI").click();
+    assert.equal(polling.reloads(), 1);
+    assert.equal(deletes, 1);
+  });
+}
+
+test("macOS discovery after interrupted verification cannot certify update success", async t => {
+  const { bridge, updater, statusFile } = windowsBridge(t, "darwin");
+  const update = { id: "orphan", target: "1.0.4", phase: "verifying", result: null };
+  updater.writeStatus(update);
+  let reads = 0;
+  let deletes = 0;
+  const original = windowsClient({
+    ...bridge,
+    getUpdate() { return ++reads === 1 ? update : bridge.getUpdate(); },
+    acknowledge() { deletes++; },
+  }, "darwin", "1.0.3");
+  await settle(30);
+  assert.equal(fs.existsSync(statusFile), false, "the bridge discarded the orphaned status");
+  assert.doesNotMatch(original.body.textContent, /PUI v1\.0\.4 installed/);
+  assert.match(original.body.textContent, /Update outcome unavailable/);
+  assert.equal(original.findRestart().disabled, false);
+  await original.findButton("Reload PUI").click();
+  assert.equal(original.reloads(), 1);
+  assert.equal(deletes, 0);
+});
+
+test("macOS reload preserves and displays a failure replacing the success during DELETE", async t => {
+  const { bridge, updater, statusFile } = windowsBridge(t, "darwin");
+  updater.writeStatus({ id: "old", target: "1.0.4", phase: "complete", result: "success" });
+  const current = windowsClient({
+    ...bridge,
+    acknowledge(...args) {
+      updater.writeStatus({ id: "new", target: "1.0.5", phase: "complete", result: "rolled-back", restored: "1.0.4" });
+      return bridge.acknowledge(...args);
+    },
+  }, "darwin");
+  await settle();
+  assert.equal(JSON.parse(fs.readFileSync(statusFile)).id, "new");
+  assert.match(current.body.textContent, /PUI v1\.0\.4 was restored/);
+});
+
+test("Reload PUI in an older Windows tab cannot acknowledge another client's Quit or Restart failure", async (t) => {
+  const { bridge, updater, statusFile } = windowsBridge(t);
+  updater.quitPiWeb = updater.restartPiWeb = () => { throw new Error("launch failed"); };
+  for (const title of ["Quit PUI", "Restart PUI"]) {
+    updater.writeStatus({ id: "old", target: "1.0.4", phase: "complete", result: "success" });
+    const first = windowsClient(bridge);
+    const second = windowsClient(bridge);
+    await settle();
+    await second.body.children.find(item => item.title === title).click();
+    assert.match(second.body.textContent, /launch failed/);
+    const failure = fs.readFileSync(statusFile, "utf8");
+    await first.findButton("Reload PUI").click();
+    assert.equal(first.reloads(), 1);
+    assert.ok(fs.existsSync(statusFile), "stale Reload PUI erased the launch failure");
+    assert.equal(fs.readFileSync(statusFile, "utf8"), failure);
+    await second.findClose().click();
+    assert.equal(fs.existsSync(statusFile), false);
+  }
+});
+
+test("Windows update acknowledgments only consume the displayed transaction and terminal state", async (t) => {
+  const { bridge, updater, statusFile } = windowsBridge(t);
+  const success = { id: "old", target: "1.0.4", phase: "complete", result: "success" };
+  const rollback = { ...success, target: "1.0.5", result: "rolled-back", restored: "1.0.4" };
+  for (const newer of [
+    { ...success, id: "new" },
+    { ...success, target: "1.0.5" },
+    { ...success, phase: "failed", result: "aborted" },
+    rollback,
+    { id: "new", phase: "complete", result: "restarted" },
+  ]) {
+    updater.writeStatus(success);
+    const harness = windowsClient(bridge);
+    await settle();
+    updater.writeStatus(newer);
+    await harness.findButton("Reload PUI").click();
+    assert.ok(fs.existsSync(statusFile), "a newer status must survive Reload PUI");
+    assert.deepEqual(JSON.parse(fs.readFileSync(statusFile)), newer);
+  }
+  for (const status of [success, rollback, { id: "abort", target: "1.0.5", phase: "failed", result: "aborted" }]) {
+    updater.writeStatus(status);
+    const harness = windowsClient(bridge);
+    await settle();
+    if (status.result !== "aborted") await harness.findButton("Reload PUI").click();
+    assert.equal(fs.existsSync(statusFile), false, status.result);
+  }
+});
+
+test("an unqualified Windows DELETE from a legacy client preserves newer status", async (t) => {
+  const { bridge, updater, statusFile } = windowsBridge(t);
+  const handlers = windowsHandlers(bridge);
+  for (const status of [
+    { id: "new", phase: "failed", result: "failed" },
+    { id: "new", phase: "complete", result: "success", target: "1.0.4" },
+  ]) {
+    updater.writeStatus(status);
+    const result = await handlers.DELETE({ headers: new Headers() });
+    assert.equal(result.body.acknowledged, false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(statusFile)), status);
+  }
+});
+
+test("POSIX keeps unqualified update acknowledgment", (t) => {
+  const posix = windowsBridge(t, "linux");
+  posix.updater.writeStatus({ id: "old", phase: "complete", result: "success", target: "1.0.4" });
+  assert.equal(posix.bridge.acknowledge().acknowledged, true);
+  assert.equal(fs.existsSync(posix.statusFile), false);
+});
+
+test("Windows update polling stops on another client's lifecycle failure and dismisses only that failure", async () => {
+  const calls = [];
+  let failureId;
+  const harness = appHarness(async (_url, options = {}) => {
+    calls.push(options.method || "GET");
+    if (options.method === "DELETE") {
+      failureId = options.headers["X-PUI-Failure-Id"];
+      return response({ acknowledged: true });
+    }
+    if (failureId) return response({ updateAvailable: true, latestVersion: "1.0.6" });
+    if (calls.length <= 2) return response({ id: "old", target: "1.0.5", phase: "verifying" });
+    if (calls.length > 101) return new Promise(() => {});
+    return response({ id: "new", phase: "failed", result: "failed", error: "ownership conflict" });
+  }, { windows: true });
+  await settleUntil(() => /ownership conflict/.test(harness.body.textContent) || calls.length > 101);
+  await settle();
+  assert.equal(calls.length, 3, "polling ends on the first failure");
+  assert.match(harness.body.textContent, /PUI action did not complete: ownership conflict/);
+  assert.equal(harness.findRestart().disabled, false);
+  assert.equal(harness.body.children.find(item => item.title === "Quit PUI").disabled, false);
+  await harness.findClose().click();
+  assert.equal(failureId, "new");
+  assert.deepEqual(calls, ["GET", "GET", "GET", "DELETE", "GET"]);
+  assert.ok(harness.findButton("Install"));
+});
+
+for (const replacement of [
+  { id: "restart", phase: "restarting" },
+  { id: "quit", phase: "quitting" },
+  { id: "other", target: "1.0.5", phase: "verifying" },
+  { id: "update", target: "1.0.5", phase: "unknown" },
+]) {
+  test(`Windows update polling bounds unrelated ${replacement.phase} progress and can resume`, async () => {
+    const update = { id: "update", target: "1.0.5", phase: "verifying" };
+    let reads = 0;
+    let resume = false;
+    let finish = false;
+    let challenge;
+    const harness = appHarness(async (_url, options = {}) => {
+      if (options.method === "PATCH") {
+        await new Promise(resolve => { challenge = resolve; });
+        return response({ requiresConfirmation: true });
+      }
+      reads++;
+      if (reads > 1001) return new Promise(() => {});
+      if (finish) return response({ ...update, phase: "complete", result: "success" });
+      if (reads <= 120 || resume) return response(update);
+      return response(replacement);
+    }, { windows: true, confirm: () => false });
+    const quit = harness.body.children.find(item => item.title === "Quit PUI");
+    await settleUntil(() => harness.findButton("Keep waiting") || reads > 1001);
+    await settle();
+    assert.equal(reads, 135, "only 15 consecutive unrelated responses count as missing progress");
+    assert.match(harness.body.textContent, /PUI stopped reporting update progress/);
+    assert.ok(harness.findButton("Reload PUI"));
+    assert.equal(quit.disabled, false);
+    assert.equal(harness.findRestart().disabled, false);
+    const quitting = quit.click();
+    await harness.findButton("Keep waiting").click();
+    challenge();
+    await quitting;
+    assert.ok(harness.findButton("Keep waiting"), "a pending Quit must not consume the resume action");
+    resume = true;
+    await harness.findButton("Keep waiting").click();
+    await settle();
+    assert.equal(quit.disabled, true);
+    assert.equal(harness.findRestart().disabled, true);
+    assert.match(harness.body.textContent, /Verifying/);
+    finish = true;
+    assert.ok(await settleUntil(() => /PUI v1\.0\.5 installed/.test(harness.body.textContent)));
+    assert.equal(quit.disabled, false);
+    assert.equal(harness.findRestart().disabled, false);
+  });
+}
+
+for (const timing of ["before", "during", "after"]) {
+  test(`cancelling Windows Quit preserves startup discovery resolved ${timing} the activity check`, async () => {
+    const calls = [];
+    let discover, challenge;
+    const harness = appHarness(async (_url, options = {}) => {
+      calls.push(options.method || "GET");
+      if (options.method === "PATCH") {
+        await new Promise(resolve => { challenge = resolve; });
+        return response({ requiresConfirmation: true });
+      }
+      await new Promise(resolve => { discover = resolve; });
+      return response({ updateAvailable: true, latestVersion: "1.0.5" });
+    }, { windows: true, confirm: () => false });
+    if (timing === "before") { discover(); await settle(); }
+    const quitting = harness.body.children.find(item => item.title === "Quit PUI").click();
+    if (timing === "during") { discover(); await settle(); }
+    challenge();
+    await quitting;
+    if (timing === "after") discover();
+    await settle();
+    assert.deepEqual(calls, ["GET", "PATCH"]);
+    assert.ok(harness.findButton("Install"));
+  });
+}
+
+test("late startup discovery cannot replace an accepted Windows Quit", async () => {
+  let release;
+  const calls = [];
+  const harness = appHarness(async (_url, options = {}) => {
+    calls.push(options.method || "GET");
+    if (calls.length === 1) {
+      await new Promise(resolve => { release = resolve; });
+      return response({ updateAvailable: true, latestVersion: "1.0.5" });
+    }
+    if (options.method === "PATCH") return response({ accepted: true });
+    throw new Error("disconnected");
+  }, { windows: true });
+  await harness.body.children.find(item => item.title === "Quit PUI").click();
+  release();
+  await settle();
+  assert.deepEqual(calls, ["GET", "PATCH", "GET"]);
+  assert.match(harness.body.textContent, /Pi Web disconnected/);
+  assert.equal(harness.findButton("Install"), null);
+});
+
+test("late startup discovery cannot replace a Windows Quit failure before dismissal", async () => {
+  let release;
+  const calls = [];
+  const harness = appHarness(async (_url, options = {}) => {
+    calls.push(options.method || "GET");
+    if (calls.length === 1) await new Promise(resolve => { release = resolve; });
+    if (options.method === "PATCH") return response({ error: "launch failed", failureId: "quit" }, false);
+    if (options.method === "DELETE") return response({ acknowledged: true });
+    return response({ updateAvailable: true, latestVersion: "1.0.5" });
+  }, { windows: true });
+  await harness.body.children.find(item => item.title === "Quit PUI").click();
+  assert.match(harness.body.textContent, /launch failed/);
+  release();
+  await settle();
+  await harness.findClose().click();
+  assert.deepEqual(calls, ["GET", "PATCH", "DELETE", "GET"]);
+  assert.ok(harness.findButton("Install"));
+});
+
+test("a Windows failure acknowledgment during the next Quit check cannot start stale discovery", async () => {
+  const calls = [];
+  let acknowledge, rejectQuit;
+  const harness = appHarness(async (_url, options = {}) => {
+    calls.push(options.method || "GET");
+    if (options.method === "DELETE") {
+      await new Promise(resolve => { acknowledge = resolve; });
+      return response({ acknowledged: true });
+    }
+    if (options.method === "PATCH") {
+      await new Promise(resolve => { rejectQuit = resolve; });
+      return response({ failureId: "new", error: "launch failed" }, false);
+    }
+    return response({ id: "old", phase: "failed", result: "failed" });
+  }, { windows: true });
+  await settle();
+  const dismissal = harness.findClose().click();
+  const quitting = harness.body.children.find(item => item.title === "Quit PUI").click();
+  acknowledge();
+  await settle();
+  rejectQuit();
+  await Promise.all([dismissal, quitting]);
+  assert.deepEqual(calls, ["GET", "DELETE", "PATCH"]);
+  assert.match(harness.body.textContent, /launch failed/);
+});
+
+test("a late Windows Quit acknowledgment cannot restart discovery over a newer Restart failure", async () => {
+  let release;
+  const calls = [];
+  const harness = appHarness(async (_url, options = {}) => {
+    calls.push(options.method || "GET");
+    if (options.method === "PATCH") return response({ error: "quit failed", failureId: "quit" }, false);
+    if (options.method === "PUT") return response({ error: "restart failed", failureId: "restart" }, false);
+    if (options.method === "DELETE") {
+      await new Promise(resolve => { release = resolve; });
+      return response({ acknowledged: true });
+    }
+    return response({ updateAvailable: true, latestVersion: "1.0.5" });
+  }, { windows: true });
+  await settle();
+  await harness.body.children.find(item => item.title === "Quit PUI").click();
+  const dismissal = harness.findClose().click();
+  await harness.findRestart().click();
+  release();
+  await dismissal;
+  assert.deepEqual(calls, ["GET", "PATCH", "DELETE", "PUT"]);
+  assert.match(harness.body.textContent, /restart failed/);
+});
+
+test("dismissing a Windows Quit activity check error resumes update discovery once without DELETE", async (t) => {
+  const { bridge, updater, statusFile } = windowsBridge(t);
+  updater.piWebBusy = async () => { throw new Error("invalid activity"); };
+  const calls = [];
+  const harness = windowsClient({
+    ...bridge,
+    getUpdate: () => { calls.push("GET"); return bridge.getUpdate(); },
+    acknowledge: (...args) => { calls.push("DELETE"); return bridge.acknowledge(...args); },
+  });
+  await settle();
+  assert.ok(harness.findButton("Install"));
+  await harness.body.children.find(item => item.title === "Quit PUI").click();
+  assert.match(harness.body.textContent, /invalid activity/);
+  assert.equal(fs.existsSync(statusFile), false);
+  await harness.findClose().click();
+  await settle();
+  assert.ok(harness.findButton("Install"), "the available update should return after dismissal");
+  assert.deepEqual(calls, ["GET", "GET"]);
+});
+
+test("dismissing a failed Windows Quit acknowledges the worker and resumes update discovery", async (t) => {
+  const { bridge, updater, statusFile } = windowsBridge(t);
+  updater.quitPiWeb = () => {
+    updater.writeStatus({ id: "quit-worker", phase: "failed", result: "failed", error: "ownership conflict" });
+    return { accepted: true, pid: 456 };
+  };
+  const harness = windowsClient(bridge);
+  await settle();
+  await harness.body.children.find(item => item.title === "Quit PUI").click();
+  assert.match(harness.body.textContent, /ownership conflict/);
+  assert.equal((await bridge.getUpdate()).id, "quit-worker");
+  await harness.findClose().click();
+  await settle();
+  assert.equal(fs.existsSync(statusFile), false);
+  assert.ok(harness.findButton("Install"));
+  assert.equal(harness.reloads(), 0);
+});
+
+test("Windows Quit and Restart launch errors can be dismissed without erasing another tab's failure", async (t) => {
+  const { bridge, updater, statusFile } = windowsBridge(t);
+  const failLaunch = () => { throw new Error("worker unavailable"); };
+  updater.quitPiWeb = updater.restartPiWeb = failLaunch;
+  for (const title of ["Quit PUI", "Restart PUI"]) {
+    const first = windowsClient(bridge);
+    const second = windowsClient(bridge);
+    await settle();
+    const fail = async (client) => {
+      await client.body.children.find(item => item.title === title).click();
+      assert.match(client.body.textContent, /worker unavailable/);
+      const status = JSON.parse(fs.readFileSync(statusFile));
+      assert.equal(status.result, "failed");
+      assert.ok(status.id);
+      return status;
+    };
+    const old = await fail(first);
+    const current = await fail(second);
+    assert.notEqual(old.id, current.id);
+    await first.findClose().click();
+    await settle();
+    assert.deepEqual(JSON.parse(fs.readFileSync(statusFile)), current);
+    await second.findClose().click();
+    await settle();
+    assert.equal(fs.existsSync(statusFile), false);
+    assert.ok(second.findButton("Install"));
+  }
+});
+
+test("dismissing a Windows lifecycle failure at startup only clears the displayed failure", async (t) => {
+  const { bridge, updater, statusFile } = windowsBridge(t);
+  const failure = { id: "old", phase: "failed", result: "failed", error: "worker failed" };
+  for (const newer of [
+    { ...failure, id: "new" },
+    { id: "new", phase: "restarting", result: null, at: Date.now() },
+    { id: "new", phase: "complete", result: "success", target: "1.0.4" },
+  ]) {
+    updater.writeStatus(failure);
+    const harness = windowsClient(bridge);
+    await settle();
+    assert.match(harness.body.textContent, /worker failed/);
+    updater.writeStatus(newer);
+    await harness.findClose().click();
+    await settle();
+    assert.deepEqual(JSON.parse(fs.readFileSync(statusFile)), newer);
+  }
+  updater.writeStatus(failure);
+  const harness = windowsClient(bridge);
+  await settle();
+  await harness.findClose().click();
+  await settle();
+  assert.ok(harness.findButton("Install"));
+});
+
+test("confirmed Quit stops polling on disconnect without reload or restart; a failed worker restores controls", async () => {
+  for (const failed of [false, true]) {
+    const calls = [];
+    const harness = appHarness(async (_url, options = {}) => {
+      if (!calls.length && !options.method) return response({});
+      calls.push(options.method || "GET");
+      if (options.method === "PATCH") return response(JSON.parse(options.body).confirmed ? { accepted: true } : { requiresConfirmation: true });
+      if (failed) return response({ result: "failed", error: "ownership conflict" });
+      throw new Error("offline");
+    }, { windows: true });
+    await settle();
+    const quit = harness.body.children.find((item) => item.title === "Quit PUI");
+    await quit.click();
+    await settle();
+    assert.deepEqual(calls, ["PATCH", "PATCH", "GET"]);
+    assert.equal(harness.reloads(), 0);
+    assert.equal(quit.disabled, !failed);
+    assert.equal(harness.findRestart().disabled, !failed);
+    if (failed) assert.match(harness.body.textContent, /ownership conflict/);
+  }
+});
+
+test("idle Quit sends one request and excludes Restart and Install while awaiting shutdown", async () => {
+  const calls = [];
+  let disconnected = false;
+  const harness = appHarness(async (_url, options = {}) => {
+    if (options.method) {
+      calls.push(options.method);
+      return response({ accepted: true });
+    }
+    if (!calls.length) return response({ updateAvailable: true, latestVersion: "1.0.5" });
+    if (disconnected) throw new Error("offline");
+    return response({ phase: "quitting" });
+  }, { windows: true, confirm: () => { calls.push("confirm"); return false; } });
+  await settle();
+  const install = harness.findButton("Install");
+  const quit = harness.body.children.find((item) => item.title === "Quit PUI");
+  const quitting = quit.click();
+  await settle();
+  assert.equal(quit.disabled, true);
+  assert.equal(harness.findRestart().disabled, true);
+  await install.click();
+  await harness.findRestart().click();
+  await quit.click();
+  disconnected = true;
+  await quitting;
+  assert.deepEqual(calls, ["PATCH"]);
+  assert.match(harness.body.textContent, /Pi Web disconnected/);
+  assert.equal(harness.reloads(), 0);
+});
+
 test("the restart button reuses PUI styling, sits below the update card, and reloads after Pi Web comes back", async () => {
   const calls = [];
   let stage = "up-old";
@@ -808,6 +1576,28 @@ test("reconciliation updates an older owned refresh sidecar without stacking lau
   assert.equal(fs.readFileSync(path.join(root, ".next/server/app/index.html"), "utf8").split('/pui-update.js?pui=').length, 2);
 });
 
+test("reconciliation replaces a certified older bridge and client even when Pi Web and startup refresh are unchanged", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-controls-upgrade-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  piWebFixture(root);
+  const { identityHash, ...core } = applyIntegration({ repoRoot, piWebRoot: root });
+  const manifestFile = path.join(root, ".pui-update-integration.json");
+  const files = ["pui-update-bridge.cjs", "public/pui-update.js"];
+  const originals = files.map((file) => core.files[file]);
+  for (const file of files) {
+    fs.writeFileSync(path.join(root, file), "// previous release");
+    core.files[file] = crypto.createHash("sha256").update("// previous release").digest("hex");
+  }
+  fs.writeFileSync(manifestFile, JSON.stringify({
+    ...core, identityHash: crypto.createHash("sha256").update(JSON.stringify(core)).digest("hex"),
+  }));
+  assert.equal(verifyIntegration({ repoRoot, piWebRoot: root }).ok, false);
+  const updated = applyIntegration({ repoRoot, piWebRoot: root });
+  assert.deepEqual(files.map((file) => updated.files[file]), originals);
+  assert.equal(removeIntegration(root).action, "removed");
+  assert.doesNotMatch(fs.readFileSync(path.join(root, ".next/server/app/index.html"), "utf8"), /pui-update\.js/);
+});
+
 test("changed sidecars and launcher originals are preserved by apply and uninstall", (t) => {
   for (const artifact of ["pui-model-refresh.cjs", "bin/pi-web.js.pui-update-original"]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-startup-drift-"));
@@ -822,4 +1612,19 @@ test("changed sidecars and launcher originals are preserved by apply and uninsta
     assert.equal(removeIntegration(root).action, "preserved");
     assert.deepEqual(fs.readFileSync(file), before);
   }
+});
+
+test("Mac progress shows a blocked rollback without losing the active transaction", async () => {
+  let blocked = true;
+  const harness = appHarness(async () => response({
+    id: "active", target: "1.1.0", phase: blocked ? "installing" : "complete",
+    result: blocked ? null : "rolled-back", restored: "1.0.0",
+    error: blocked ? "Rollback paused until Pi Web stops safely." : "Validation failed",
+  }), { mac: true });
+  await settle();
+  const progress = harness.body.textContent;
+  blocked = false;
+  await settle();
+  assert.match(progress, /Rollback paused until Pi Web stops safely/);
+  assert.match(harness.body.textContent, /PUI v1\.0\.0 was restored/);
 });

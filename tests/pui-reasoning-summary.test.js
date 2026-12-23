@@ -852,10 +852,15 @@ function packageFixture(t) {
         }
     }`;
   for (const root of [coding, standalone]) {
+    for (const tool of ["bash", "edit", "write"]) {
+      const name = tool === "bash" ? "config.name" : JSON.stringify(tool);
+      const label = tool === "bash" ? "config.label" : name;
+      write(root, "dist/core/tools/" + tool + ".js", "function make(config) { return {\n        name: " + name + ",\n        label: " + label + ",\n    }; }");
+    }
     write(root, "dist/core/package-manager.js", sdk);
     write(root, "dist/core/trust-manager.js", "export function hasTrustRequiringProjectResources(cwd) { return false; }");
   }
-  write(standalone, "dist/bundle/chunks/chunk-A6IMDCBN.js", display + 'function collect(){for(const agentsSkillsDir of dirs){addResources("skills",collectAutoSkillEntries(agentsSkillsDir,"agents"),agentsMetadata,projectOverrides.skills,agentsBaseDir)}}');
+  write(standalone, "dist/bundle/chunks/chunk-A6IMDCBN.js", display + 'function shell(config){return{name:config.name,label:config.label}}function edit(){return{name:"edit",label:"edit"}}function write(){return{name:"write",label:"write"}}function collect(){for(const agentsSkillsDir of dirs){addResources("skills",collectAutoSkillEntries(agentsSkillsDir,"agents"),agentsMetadata,projectOverrides.skills,agentsBaseDir)}}');
   write(standalone, "dist/bundle/chunks/chunk-NNJPE6BD.js", 'function hasTrustRequiringProjectResources(cwd){return false}');
   write(standalone, "dist/bundle/chunks/chunk-VTP3ARJO.js", aiSource);
   return { root, piWeb, coding, ai, standalone };
@@ -867,6 +872,20 @@ function skillTargets(fixture) {
     ...["chunk-A6IMDCBN.js", "chunk-NNJPE6BD.js"].map(file => path.join(fixture.standalone, "dist/bundle/chunks", file)),
   ];
 }
+
+test("shell and mutation tools opt into sequential batches in both SDKs and the CLI", (t) => {
+  const { apply, remove } = patchModule();
+  const fixture = packageFixture(t);
+  const files = [fixture.coding, fixture.standalone].flatMap(root =>
+    ["bash", "edit", "write"].map(name => path.join(root, "dist/core/tools", name + ".js")));
+  const bundle = path.join(fixture.standalone, "dist/bundle/chunks/chunk-A6IMDCBN.js");
+  const originals = files.map(file => fs.readFileSync(file));
+  assert.equal(apply({ repoRoot, piWebRoot: fixture.piWeb, piAgentRoot: fixture.standalone }).ok, true);
+  for (const file of files) assert.match(fs.readFileSync(file, "utf8"), /executionMode: "sequential"/, file);
+  assert.equal(fs.readFileSync(bundle, "utf8").match(/executionMode:"sequential"/g)?.length, 3);
+  assert.equal(remove(fixture.piWeb, fixture.standalone, repoRoot).action, "removed");
+  assert.deepEqual(files.map(file => fs.readFileSync(file)), originals);
+});
 
 test("apply is exact-version, atomic, idempotent, and ownership-manifested", (t) => {
   const { apply, verify, remove, manifestFile } = patchModule();
@@ -881,14 +900,14 @@ test("apply is exact-version, atomic, idempotent, and ownership-manifested", (t)
   assert.equal(fs.existsSync(path.join(fixture.piWeb, manifestFile)), true);
   const webManifest = JSON.parse(fs.readFileSync(path.join(fixture.piWeb, manifestFile), "utf8"));
   const standaloneManifest = JSON.parse(fs.readFileSync(path.join(fixture.standalone, manifestFile), "utf8"));
-  assert.equal(Object.keys(webManifest.files).length, 16, "Pi Web owns the agent route, display seams, client references and SDK skill discovery and trust");
+  assert.equal(Object.keys(webManifest.files).length, 19, "Pi Web owns the agent route, display seams, client references, SDK skills and tools");
   assert.equal(Object.values(webManifest.files).some((record) => record.key === "web-client-reference-html"), false, "the update integration exclusively owns index.html");
   const patchedClient = fs.readFileSync(path.join(fixture.piWeb, ".next/static/chunks/app/page-hash.js"));
   assert.match(patchedClient.toString(), /Refresh models/);
   const clientVersion = require("node:crypto").createHash("sha256").update(patchedClient).digest("hex").slice(0, 12);
   assert.match(fs.readFileSync(path.join(fixture.piWeb, ".next/server/app/index.rsc"), "utf8"), new RegExp(`page-hash\\.js\\?pui=${clientVersion}`));
   assert.match(fs.readFileSync(path.join(fixture.piWeb, ".next/server/app/index.html"), "utf8"), /page-hash\.js\?pui=a1b2c3d4e5f6/, "reasoning patch must not mutate integration-owned index.html");
-  assert.equal(Object.keys(standaloneManifest.files).length, 5, "standalone Pi owns three CLI chunks and two SDK modules");
+  assert.equal(Object.keys(standaloneManifest.files).length, 8, "standalone Pi owns three CLI chunks and five SDK modules");
   for (const target of skillTargets(fixture)) assert.match(fs.readFileSync(target, "utf8"), /puiRepositorySkillRoots/, target);
   fs.appendFileSync(path.join(fixture.standalone, "dist/bundle/chunks/chunk-A6IMDCBN.js"), "// user drift");
   assert.equal(verify({ repoRoot, piWebRoot: fixture.piWeb, piAgentRoot: fixture.standalone }).ok, false);
@@ -1050,7 +1069,7 @@ test("cross-runtime apply rolls Pi Web back when standalone validation fails", (
   assert.equal(fs.existsSync(`${webTarget}.pui-reasoning-original`), false);
 });
 
-for (const revision of [22, 23, 24, 25]) test("migrates verified revision " + revision + " from pristine backups", (t) => {
+for (const revision of [22, 23, 24, 25, 26]) test("migrates verified revision " + revision + " from pristine backups", (t) => {
   const { apply, verify, remove, manifestFile } = patchModule();
   const fixture = packageFixture(t);
   const originals = skillTargets(fixture).map(file => fs.readFileSync(file));
@@ -1066,7 +1085,7 @@ for (const revision of [22, 23, 24, 25]) test("migrates verified revision " + re
   for (const target of skillTargets(fixture)) assert.equal(fs.readFileSync(target, "utf8").includes("puiRepositorySkillRoots"), revision >= 23, target);
   const migrated = apply({ repoRoot, piWebRoot: fixture.piWeb, piAgentRoot: fixture.standalone });
   assert.equal(migrated.ok, true);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.piWeb, manifestFile), "utf8")).revision, 26);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.piWeb, manifestFile), "utf8")).revision, 27);
   const agentRoute = path.join(fixture.piWeb, ".next/server/app/api/agent/[id]/route.js");
   assert.match(fs.readFileSync(agentRoute, "utf8"), /pui_stop_background_tasks/);
   assert.equal(verify({ repoRoot, piWebRoot: fixture.piWeb, piAgentRoot: fixture.standalone }).ok, true);

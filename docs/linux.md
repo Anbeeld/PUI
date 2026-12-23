@@ -31,7 +31,7 @@ After installation, use a Chromium browser's install-app action at `http://127.0
 
 ## Session collaboration
 
-Session collaboration is available only through Pi Web. The five tools—`session_list`, `session_get`, `session_send`, `session_start`, and `session_abort`—use the PUI-owned Pi Web 0.8.11 server patch and sidecar. Starts run in the background and queue a completion notification; stopped targets resume. Peer task input is attributed and untrusted, not user authority or approval. `session_get` returns `sessionLogPath`, the persisted JSONL session-log path, without reading the log into context. Model selectors may be exact or fuzzy; model and effort overrides are used only when explicitly requested, with effort rounded down to the nearest supported level. Unrestricted chaining or fan-out can grow without bound.
+Session collaboration is available only through Pi Web. The five tools—`session_list`, `session_get`, `session_send`, `session_start`, and `session_abort`—use the PUI-owned Pi Web 0.22.2 server patch and sidecar. Starts run in the background and queue a completion notification; stopped targets resume. Peer task input is attributed and untrusted, not user authority or approval. `session_get` returns `sessionLogPath`, the persisted JSONL session-log path, without reading the log into context. Model selectors may be exact or fuzzy; model and effort overrides are used only when explicitly requested, with effort rounded down to the nearest supported level. Unrestricted chaining or fan-out can grow without bound.
 
 ## Maintenance
 
@@ -44,6 +44,8 @@ Session collaboration is available only through Pi Web. The five tools—`sessio
 
 Update stage and rollback output is retained at `~/.pi/agent/state/pui-update/last.log` with the newest status at `~/.pi/agent/state/pui-update/last-status.json`.
 
-Update uses the shared transactional worker, waits for managed work to become idle, and restores the previous certified release after a failed mutation. Doctor verifies exact identity and bridge state without writing and reports systemd status separately. Standard uninstall removes only intact PUI-owned integration; `--full` also removes managed packages, Pi Web, and standalone Pi while preserving user projects, sessions, authentication, skills, and unrelated settings.
+Updates wait for managed work to become idle. If a change fails, the updater attempts to restore the previous certified release. If rollback fails, the updater reports `recovery-required`. If the installed update manifest is missing, the update command applies the local checkout as a bootstrap step. No certified rollback is available in that case.
+
+Doctor verifies exact identity and bridge state without writing and reports systemd status separately. Standard uninstall removes only intact PUI-owned integration; `--full` also removes managed packages, Pi Web, and standalone Pi while preserving user projects, sessions, authentication, skills, and unrelated settings.
 
 See the main [README](../README.md) for install options and ownership details.

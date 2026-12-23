@@ -2,7 +2,7 @@
 
 This file records the upstream interfaces and live behaviors that PUI relies on. Recheck them before a release and whenever an upstream major version changes.
 
-## Managed versions for PUI 1.4.1
+## Managed versions for PUI 1.5.0
 
 | Package | Pin |
 |---|---:|
@@ -18,6 +18,10 @@ This file records the upstream interfaces and live behaviors that PUI relies on.
 | `@99percentpeople/pi-background-tasks` | 2.2.0 |
 
 `stack.json` pins these direct managed versions. Release validation rejects ranges, `latest`, and a Playwright MCP command that differs from its exact managed version. Transitive npm dependencies and model-catalog data are not frozen.
+
+The `pi-fff@0.1.14` pin remains for older updaters. Its entry in `retiredPiPackages` excludes it from the installed composition.
+
+Both native hosts use `desktop.revision` **3**. Windows builds download `Microsoft.Web.WebView2` **1.0.4402.50** from NuGet and check the package against `desktop.sdkSha256` (`ce932a5fc2e49a050839434eec3d31f8ff0b7cb8e2ffcc79cb541b256f4b1f2b`). The pin covers the build SDK. The Windows host uses the installed WebView2 Runtime and macOS uses system WebKit.
 
 ## Interfaces to recheck
 
@@ -52,6 +56,16 @@ This file records the upstream interfaces and live behaviors that PUI relies on.
 
 If an assumption changes, adapt the scripts and tests to the current upstream contract and update this table.
 
+## v1.5.0 native host and migration checks
+
+Use isolated installations on each target platform. Record the OS, architecture, commands, results and skipped cases separately. This checklist does not record a pass.
+
+- On [Windows](windows.md), run `node --test tests/pui-desktop-host.integration.js` in an interactive session with the Desktop prerequisites. This separate check downloads the pinned SDK, builds the host and exercises WebView2 with a local fixture. Check DPI awareness, profile isolation, repeated launch and shutdown.
+- On [macOS](macos.md), run `node --test tests/pui-mac-build.test.js tests/pui-mac-app-mode.test.js tests/pui-mac-runtime.test.js` with the build tools and a graphical session. Check the signed app, WebKit reopen behavior and LaunchAgent ownership. Confirm the native cases ran.
+- On each platform, upgrade a v1.4.1 installation through its Pi Web updater to v1.5.0. With prerequisites present and no saved mode, check that Desktop opens from Start or Finder and doctor verifies revision 3. Check migration of the Windows Startup launcher or Mac LaunchAgent, then repeat with autostart absent and verify it stays absent. Exercise a failed update and verify recovery of the prior release and startup state.
+- Repeat with missing build prerequisites. Confirm the warning and saved Web fallback. Check that subsequent updates preserve Web and that an explicit Desktop reinstall after restoring prerequisites builds a working host. Verify a matching healthy build is reused on update. A Windows SDK checksum mismatch or Mac signing failure must stop the build.
+- Open the same session in the app and browser. Check the installed version on the new-session page, close the app and confirm Pi Web stays available. Reopen, restart, then cancel **Quit PUI** during active work. Confirm work continues. Confirming Quit should stop the server for both clients. Recover with `./restart.ps1` on Windows or `bash ./restart.sh` on macOS.
+
 ## Manual release checks
 
 These checks require a live model session, upstream service, or desktop browser and are not simulated by the installer:
@@ -63,7 +77,7 @@ These checks require a live model session, upstream service, or desktop browser 
 5. Confirm Pi Web lists the same packages and skills as the CLI. Start in a Git repository with only `.claude/skills/demo/SKILL.md` as a project resource. Check that Pi asks for trust before exposing the skill. After granting trust, check `load_skill` and refresh with `/reload`.
 6. Install and launch the PWA on supported desktop browsers and confirm it uses the same sessions and configuration.
 7. Across supported GPT, Claude, and Gemini model families, exercise explicit questionnaires, unresolved user-owned choices, context-resolved choices, low-risk delegated choices, batches over four independent questions, dependent follow-ups, recommendations, reserved labels, and preview/multi-select conflicts in both the terminal and Pi Web; record missed questions and unnecessary interruptions.
-8. Use the published v1.4.0 Pi Web updater to upgrade a native MCP profile with `pi-fff` to v1.4.1 without a checkout. Verify the old updater accepts the compatibility pin and the installed composition and doctor exclude FFF. Confirm the package is retired, its settings survive, and native `grep` and `read` find known text inside and outside the project. On Windows, check Unicode in piped Python output with and without explicit encoding overrides.
+8. For the v1.4.1 migration regression, use the published v1.4.0 Pi Web updater to upgrade a native MCP profile with `pi-fff` to v1.4.1 without a checkout. Verify the old updater accepts the compatibility pin and the installed composition and doctor exclude FFF. Confirm the package is retired, its settings survive, and native `grep` and `read` find known text inside and outside the project. On Windows, check Unicode in piped Python output with and without explicit encoding overrides.
 9. Confirm the six managed Playwright tools register directly while a non-direct tool remains discoverable and callable through native deferred discovery.
 10. Add two supported OAuth accounts with `pi-accounts` and switch between them in both the terminal and Pi Web.
 11. Run `/usage` for the active provider and toggle `/fast` for a supported Codex model in both the terminal and Pi Web.

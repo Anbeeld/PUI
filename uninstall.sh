@@ -49,40 +49,17 @@ fi
 PIWEB_BIN="$(command -v pi-web 2>/dev/null || true)"
 PIWEB_PATH="$(dirname "$PIWEB_BIN"):${PATH:-/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
 if [ "$OS_NAME" = "macOS" ]; then
+  MAC_LOCK="$(node "$SCRIPT_DIR/lib/pui-mac-app-mode.js" lock uninstall "$$" "$PPID")"
+  trap 'node "$SCRIPT_DIR/lib/pui-mac-app-mode.js" unlock "$MAC_LOCK" "$$" || exit 1' EXIT
   PLIST="$HOME/Library/LaunchAgents/com.pui.piweb.plist"
-  if [ -f "$PLIST" ] && [ -n "$PIWEB_BIN" ] && cmp -s "$PLIST" <(cat <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.pui.piweb</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$PIWEB_BIN</string>
-    <string>--no-open</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key><false/>
-  </dict>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PI_WEB_SKIP_VERSION_CHECK</key><string>1</string>
-    <key>PATH</key><string>$PIWEB_PATH</string>
-  </dict>
-</dict>
-</plist>
-EOF
-); then
-    echo "  removing canonical LaunchAgent com.pui.piweb..."
-    launchctl unload "$PLIST" 2>/dev/null || true
-    rm -f "$PLIST"
-  elif [ -f "$PLIST" ]; then
-    echo "  LaunchAgent com.pui.piweb differs from the complete canonical shape; preserving (user-owned)." >&2
+  OWNED="$(node "$SCRIPT_DIR/lib/pui-mac-app-mode.js" owned-agent)"
+  if [ "$OWNED" = yes ] || { [ ! -e "$PLIST" ] && [ ! -L "$PLIST" ]; }; then
+    node "$SCRIPT_DIR/lib/pui-updater.js" stop-mac --idle
   else
-    echo "  no com.pui.piweb LaunchAgent found"
+    echo "  LaunchAgent com.pui.piweb differs from the complete canonical shape; preserving (user-owned)." >&2
+    node "$SCRIPT_DIR/lib/pui-mac-app-mode.js" require-stopped
   fi
+  node "$SCRIPT_DIR/lib/pui-mac-app-mode.js" remove
 elif [ "$OS_NAME" = "Linux" ]; then
   SERVICE_FILE="$HOME/.config/systemd/user/pui-piweb.service"
   if [ -f "$SERVICE_FILE" ] && [ -n "$PIWEB_BIN" ] && cmp -s "$SERVICE_FILE" <(cat <<EOF

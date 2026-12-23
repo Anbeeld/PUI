@@ -1,24 +1,34 @@
-param([string]$RepoRoot, [string]$FixtureRoot, [string]$Failure)
+param([string]$RepoRoot, [string]$FixtureRoot, [string]$Failure, [string]$Mode)
 $ErrorActionPreference = "Stop"
 $env:APPDATA = $FixtureRoot
 $env:PI_WEB_SKIP_VERSION_CHECK = "original"
-$global:fixtureRunning = $true
+$env:TEMP = $env:TMP = $env:LOCALAPPDATA = $FixtureRoot
+$fixtureMode = $Mode
+$global:fixtureRunning = $Failure -ne 'stopped'
 $global:fixtureLaunched = $false
-function Get-CimInstance {
-  if ($global:fixtureRunning) {
-    [pscustomobject]@{ ProcessId = 4242; CommandLine = 'C:\npm\node_modules\@agegr\pi-web\bin\pi-web.js'; Name = 'node.exe' }
+function Stop-Process { throw "unsafe process stop" }
+function Get-CimInstance { throw "restart must delegate process inspection" }
+function node {
+  if ($args[1] -eq 'get') {
+    return ('{"mode":"' + $fixtureMode + '","healthy":true}')
   }
-}
-function Get-NetTCPConnection { @() }
-function Stop-Process {
-  param($Id, [switch]$Force, $ErrorAction)
+  if ($args[1] -ne 'stop-managed' -or $fixtureMode -eq 'Desktop') { throw 'unexpected updater call' }
   if ($Failure -eq 'stop') { throw 'fixture stop failure' }
-  if ($Id -ne 4242) { throw 'unexpected process' }
   $global:fixtureRunning = $false
-  Write-Output 'STOPPED'
+  Write-Host 'STOPPED'
 }
+$global:LASTEXITCODE = 0
 function Start-Process {
-  param($FilePath, $ArgumentList, $WindowStyle, $ErrorAction)
+  param($FilePath, $ArgumentList, $WindowStyle, $ErrorAction, [switch]$PassThru)
+  if (!(Test-Path -LiteralPath "$FixtureRoot\pui-update.lock")) { throw 'missing lifecycle lock' }
+  if ($fixtureMode -eq 'Desktop') {
+    if ($FilePath -ne "$FixtureRoot\Programs\PUI\PUI.exe" -or $ArgumentList -ne '--restart') { throw 'wrong desktop invocation' }
+    $global:fixtureLaunched = $true
+    Write-Host 'DESKTOP'
+    $proc = [pscustomobject]@{ ExitCode = [int]($Failure -eq 'desktop'); Handle = 1 }
+    $proc | Add-Member ScriptMethod WaitForExit { return $true }
+    return $proc
+  }
   if ($Failure -eq 'launch') { throw 'fixture launch failure' }
   if ($global:fixtureRunning) { throw 'launched before shutdown' }
   if ($WindowStyle -ne 'Hidden') { throw 'launch must be hidden' }
@@ -31,6 +41,7 @@ function Invoke-WebRequest {
   if ($Failure -eq 'health') { throw 'fixture unhealthy' }
   [pscustomobject]@{ StatusCode = 200 }
 }
+function Invoke-RestMethod { [pscustomobject]@{ runningSessionIds=@(); subagentsActiveSessionIds=@() } }
 function Start-Sleep {}
 & (Join-Path $RepoRoot 'restart.ps1')
 if (-not $global:fixtureLaunched) { throw 'never launched' }

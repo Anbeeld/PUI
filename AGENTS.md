@@ -2,7 +2,7 @@
 
 ## Purpose and boundaries
 
-PUI is a composition profile for vanilla Pi. It installs exact upstream components without a separate PUI runtime process, persistent service, retained checkout, or Pi fork. A small inert update extension, a lightweight skill-loader extension, and an exact Pi Web integration remain installed.
+PUI is a composition profile for vanilla Pi. It installs exact upstream components without a separate resident PUI service, retained checkout, or Pi fork. Optional Desktop mode runs a native host process on Windows or macOS that connects to the same Pi Web server as browser clients. A small inert update extension, a lightweight skill-loader extension, and an exact Pi Web integration remain installed.
 
 - Treat `stack.json` as the source of truth for exact managed package versions, retired packages, paths, tools, MCP configuration, web routing, shipped subagent model-mapping defaults, pi-goal continuation limits, PUI-owned extension metadata, and the Pi Web endpoint. `package.json.version` is the source release version; the installed update-extension manifest is the installed identity.
 - Preserve unrelated user configuration. Back up existing JSON before changing it, validate inputs, and use structural merges instead of textual replacement.

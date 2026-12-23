@@ -43,12 +43,21 @@ try {
   assert.ok(manifest.includes('PI_WEB_APP_NAME?.trim()||"PUI"') && manifest.includes("maskable-512.png?v=2"));
   const app = ".next/static/chunks/app";
   const page = fs.readdirSync(path.join(piWebRoot, app)).find(name => /^page-.*\.js$/.test(name));
-  for (const file of [app + "/" + page, ".next/server/app/page.js"]) {
+  for (const [file, runtime] of [[app + "/" + page, "i"], [".next/server/app/page.js", "e"]]) {
     const content = read(file);
+    const heading = 'className:"new-session-brand-name",children:';
+    assert.ok(read(file + ".pui-original").includes(`(0,${runtime}.jsx)("span",{${heading}"Pi Web"})`), file);
+    const version = `(0,${runtime}.jsx)("span",{style:{fontSize:"calc(1em - 6px)"},children:"v${require("../package.json").version}"})`;
+    assert.ok(content.includes(`(0,${runtime}.jsxs)("span",{${heading}["PUI ",${version}]})`), file);
+    assert.ok(content.includes(`children:["web v","${stack.upstream.gui.version}"]`), file);
+    assert.ok(content.includes(`children:["pi v","${stack.upstream.agentRuntime.version}"]`), file);
     assert.ok(content.includes('if("load_skill"===') && content.includes('??"0.0.0"}`:"PUI")'), file);
     assert.equal(spawnSync(process.execPath, ["--check", path.join(piWebRoot, file)]).status, 0);
   }
   const css = fs.readdirSync(path.join(piWebRoot, ".next/static/css")).map(file => read(".next/static/css/" + file)).join("");
+  // The version inherits these heading sizes minus 6px (16px desktop, 14px narrow).
+  assert.match(css, /\.new-session-brand-name\{[^}]*font-size:22px[;}]/);
+  assert.match(css, /@media \(max-width:640px\)\{(?:[^{}]+\{[^{}]*\})*\.new-session-brand-name\{font-size:20px\}/);
   assert.ok(css.includes(".extension-widget-triggers{flex:none") && css.includes(".extension-widget-trigger:last-child{border-right:0}"));
   applyIntegration({ repoRoot, piWebRoot });
   const sessionPatch = sessionCommunicationPatch.apply(repoRoot, piWebRoot);

@@ -14,7 +14,7 @@ function unixRestart(t, platform, failure = "", managed = true) {
   const log = path.join(dir, "calls");
   const scripts = {
     uname: `echo ${platform}`,
-    node: `echo http://127.0.0.1:3141`,
+    node: `if [[ "$1" == */pui-updater.js ]]; then echo "updater:$2" >> "$CALLS"; else echo http://127.0.0.1:3141; fi`,
     ps: "exit 0",
     lsof: "exit 0",
     sleep: "exit 0",
@@ -52,8 +52,7 @@ for (const platform of ["Linux", "Darwin"]) {
       assert.match(result.calls, /systemctl:--user stop pui-piweb/);
       assert.match(result.calls, /systemctl:--user start pui-piweb/);
     } else {
-      assert.match(result.calls, /launchctl:unload .*com.pui.piweb.plist/);
-      assert.match(result.calls, /launchctl:load .*com.pui.piweb.plist/);
+      assert.equal(result.calls.trim(), "updater:restart");
     }
     assert.match(result.stdout, /healthy/);
   });
@@ -75,8 +74,8 @@ test("restart supports manual installs without creating autostart", (t) => {
   assert.doesNotMatch(result.calls, /systemctl/);
 });
 
-for (const failure of ["", "stop", "launch", "health"]) {
-  test(`Windows restart: ${failure || "hidden launch and environment restored"}`, { skip: process.platform !== "win32" }, (t) => {
+for (const [mode, failure] of [["Legacy", ""], ["Web", "stopped"], ["Web", "stop"], ["Web", "launch"], ["Web", "health"], ["Desktop", ""], ["Desktop", "desktop"]]) {
+  test('Windows restart in ' + mode + ' mode ' + (failure || "with environment restored"), { skip: process.platform !== "win32" }, (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui-restart-win-"));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     fs.mkdirSync(path.join(dir, "npm"));
@@ -84,15 +83,16 @@ for (const failure of ["", "stop", "launch", "health"]) {
     const result = spawnSync("powershell.exe", [
       "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
       path.join(__dirname, "fixtures", "restart-windows.ps1"),
-      "-RepoRoot", root, "-FixtureRoot", dir, "-Failure", failure,
-    ], { encoding: "utf8", timeout: 15000 });
-    if (!failure) {
+      "-RepoRoot", root, "-FixtureRoot", dir, "-Mode", mode, "-Failure", failure,
+    ], { encoding: "utf8", timeout: 15000, windowsHide:true });
+    assert.equal(fs.existsSync(path.join(dir, "pui-update.lock")), false);
+    if (!failure || failure === "stopped") {
       assert.equal(result.status, 0, result.stderr);
-      assert.match(result.stdout, /STOPPED/);
+      assert.match(result.stdout, mode === "Desktop" ? /DESKTOP/ : /STOPPED/);
       assert.match(result.stdout, /VERIFIED/);
     } else {
       assert.notEqual(result.status, 0);
-      assert.match(result.stderr, failure === "stop" ? /fixture stop failure/ : failure === "launch" ? /Could not launch Pi Web/ : /did not become healthy/);
+      assert.match(result.stderr, failure === "stop" ? /fixture stop failure/ : failure === "launch" ? /Could not launch Pi Web/ : failure === "desktop" ? /--restart failed/ : /did not become healthy/);
     }
   });
 }

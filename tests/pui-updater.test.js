@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 
 const repoRoot = path.resolve(__dirname, "..");
 const installedVersion = require(path.join(repoRoot, "package.json")).version;
@@ -38,7 +38,10 @@ const {
   listPiWebProcesses,
   manualUpdateGuidance,
   piWebIdle,
+  piWebBusy,
   piWebLaunchSpec,
+  quitPiWebCommand,
+  stopManagedPiWeb,
   readCertifiedManifest,
   relaunchPiWeb,
   restartPiWebCommand,
@@ -858,6 +861,7 @@ test("Windows relaunch uses the canonical VBS so Pi Web descendants inherit a hi
   const spec = piWebLaunchSpec({
     platform: "win32",
     appData: "appdata",
+    localAppData: "appdata",
     wscriptExecutable: "wscript.exe",
     existsSync: (p) => p === piWebCmd || p === launcherVbs,
     readFileSync: (p) => p === launcherVbs ? expectedVbs : "",
@@ -865,6 +869,418 @@ test("Windows relaunch uses the canonical VBS so Pi Web descendants inherit a hi
   assert.equal(spec.file, "wscript.exe");
   assert.deepEqual(spec.args, [launcherVbs]);
   assert.equal(spec.stopsExisting, false);
+});
+
+test("Windows lifecycle validates the recorded app mode and every desktop artifact before launch", (t) => {
+  const localAppData = fs.mkdtempSync(path.join(os.tmpdir(), "pui desktop "));
+  t.after(() => fs.rmSync(localAppData, { recursive: true, force: true }));
+  const root = path.join(localAppData, "Programs", "PUI");
+  const state = path.join(localAppData, "PUI", "app-mode.json");
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(path.dirname(state));
+  const files = {};
+  for (const name of ["PUI.exe", "WebView2Loader.dll", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "LICENSE.txt"]) {
+    fs.writeFileSync(path.join(root, name), name);
+    files[name] = require("node:crypto").createHash("sha256").update(name).digest("hex");
+  }
+  const desktop = { mode: "Desktop", revision: 1, files, shortcuts: { menu: "a".repeat(64), startup: null } };
+  const options = { platform: "win32", localAppData, appData: localAppData };
+  fs.writeFileSync(state, JSON.stringify(desktop));
+  for (const [action, arg] of [["restart", "--restart"], ["quit", "--quit"], [undefined, "--ensure-update"]]) {
+    const spec = piWebLaunchSpec({ ...options, action });
+    assert.equal(spec.file, path.join(root, "PUI.exe"));
+    assert.deepEqual(spec.args, [arg]);
+    assert.equal(spec.stopsExisting, true);
+    assert.equal(spec.newProcessGroup, true);
+    assert.equal(spec.detached, undefined, "worker must still await the desktop launch result");
+  }
+  const link = path.join(localAppData, "other.exe");
+  fs.linkSync(path.join(root, "PUI.exe"), link);
+  assert.throws(() => piWebLaunchSpec(options), /PUI.exe/);
+  fs.unlinkSync(link);
+  fs.writeFileSync(path.join(root, "WebView2Loader.dll"), "damaged");
+  assert.throws(() => piWebLaunchSpec(options), /WebView2Loader/);
+  for (const invalid of [{}, { ...desktop, revision: 0 }, { ...desktop, files: { "PUI.exe": files["PUI.exe"] } }, { ...desktop, mode: "Web" }]) {
+    fs.writeFileSync(state, JSON.stringify(invalid));
+    assert.throws(() => piWebLaunchSpec(options), /invalid.*app.mode/i);
+  }
+  fs.writeFileSync(state, JSON.stringify({ mode: "Web", revision: 0, files: {}, shortcuts: {} }));
+  assert.throws(() => piWebLaunchSpec(options), /Pi Web launcher is missing/);
+});
+
+test("Quit takes one fail-closed activity sample for both main and subagent sessions", async () => {
+  for (const [runningSessionIds, subagentsActiveSessionIds, busy] of [[[], [], false], [["a"], [], true], [[], ["b"], true]]) {
+    let probes = 0;
+    assert.equal(await piWebBusy({ fetch: async () => {
+      probes++;
+      return { ok: true, json: async () => ({ runningSessionIds, subagentsActiveSessionIds }) };
+    } }), busy);
+    assert.equal(probes, 1);
+  }
+  await assert.rejects(piWebBusy({ fetch: async () => ({ ok: false, status: 503 }) }), /503/);
+  await assert.rejects(piWebBusy({ fetch: async () => ({ ok: true, json: async () => ({ runningSessionIds: [] }) }) }), /invalid activity/);
+});
+
+test("desktop control lock distinguishes restarts from installations and excludes concurrent quits", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui control "));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const result = runUpdaterChild(home, `
+    const release = updater.acquireLock("restart");
+    try {
+      let rejected = false;
+      try { updater.acquireLock("quit"); } catch { rejected = true; }
+      const lock = JSON.parse(require("node:fs").readFileSync(updater.LOCK_FILE, "utf8"));
+      process.stdout.write(JSON.stringify({ rejected, purpose: lock.purpose }));
+    } finally { release(); }
+  `);
+  assert.equal(result.rejected, true);
+  assert.equal(result.purpose, "restart");
+});
+
+test("live restart lock is readable with the desktop host's File.ReadAllText", { skip: process.platform !== "win32" }, t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui read lock "));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const result = runUpdaterChild(home, `
+    const release = updater.acquireLock("restart");
+    try {
+      const child = require("node:child_process").spawnSync("powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference='Stop'; [IO.File]::ReadAllText((Join-Path $env:TEMP 'pui-update.lock'))",
+      ], { windowsHide: true, encoding: "utf8" });
+      process.stdout.write(JSON.stringify({ code: child.status, out: child.stdout, error: child.stderr }));
+    } finally { release(); }
+  `);
+  assert.equal(result.code, 0, result.error);
+  assert.equal(JSON.parse(result.out).purpose, "restart");
+});
+
+test("a replaced lifecycle lock survives its previous owner's release", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui replaced lock "));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const result = runUpdaterChild(home, `
+    const fs = require("node:fs");
+    const release = updater.acquireLock("restart");
+    fs.writeFileSync(updater.LOCK_FILE, JSON.stringify({ pid: process.pid, id: "replacement" }));
+    let error;
+    try { release(); } catch (e) { error = e.message; }
+    process.stdout.write(JSON.stringify({ error, lock: fs.existsSync(updater.LOCK_FILE) && JSON.parse(fs.readFileSync(updater.LOCK_FILE)) }));
+  `);
+  assert.equal(result.lock.id, "replacement");
+  assert.match(result.error, /ownership changed/);
+});
+
+test("two stale recovery attempts cannot both take the lifecycle lock", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui stale lock "));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const result = runUpdaterChild(home, `
+    const fs = require("node:fs");
+    const exited = require("node:child_process").spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+    fs.writeFileSync(updater.LOCK_FILE, JSON.stringify({ pid: exited.pid, id: "stale" }));
+    // Interleave two contenders deterministically at the stale-owner probe.
+    const probe = process.kill;
+    let other, ours;
+    process.kill = (pid, signal) => {
+      if (pid === exited.pid) {
+        process.kill = probe;
+        try { other = updater.acquireLock("quit"); } catch (e) { if (e.code !== "EEXIST") throw e; }
+      }
+      return probe(pid, signal);
+    };
+    try { ours = updater.acquireLock("restart"); } catch (e) { if (!/in progress|changed/.test(e.message)) throw e; }
+    const lock = JSON.parse(fs.readFileSync(updater.LOCK_FILE));
+    process.stdout.write(JSON.stringify({ winners: Number(!!ours) + Number(!!other), expected: other ? "quit" : "restart", lock }));
+    (ours || other)();
+  `);
+  assert.equal(result.winners, 1);
+  assert.equal(result.lock.purpose, result.expected);
+});
+
+test("a desktop launcher can exit without leaving worker pipes attached to the backend", async () => {
+  const result = await runLauncher({
+    file: process.execPath, newProcessGroup: true,
+    args: ["-e", 'require("node:fs").writeSync(2,"inherited pipe");process.exit(9)'],
+  });
+  assert.equal(result.code, 9);
+  assert.equal(result.stderr, "");
+});
+
+test("detached Quit carries only explicit confirmation to the worker", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui quit dispatch "));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const result = runUpdaterChild(home, `
+    const calls = [];
+    require("node:child_process").spawn = (_, args) => {
+      calls.push(args.slice(1));
+      return { pid: 44, on() {}, unref() {} };
+    };
+    const file = ${JSON.stringify(updaterModulePath)};
+    delete require.cache[file];
+    for (const confirmed of [false, "true", true]) require(file).quitPiWeb(confirmed);
+    process.stdout.write(JSON.stringify({ calls }));
+  `);
+  assert.deepEqual(result.calls, [["quit"], ["quit"], ["quit", "--confirmed"]]);
+});
+
+test("a missing lifecycle worker cannot overwrite the bridge's failure when its spawn error arrives", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui failed quit "));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { status } = runUpdaterChild(home, `
+    const cp = require("node:child_process");
+    const spawn = cp.spawn;
+    cp.spawn = () => spawn(require("node:path").join(os.tmpdir(), "missing-worker.exe"));
+    const file = ${JSON.stringify(updaterModulePath)};
+    delete require.cache[file];
+    const worker = require(file);
+    try { worker.quitPiWeb(false); }
+    catch (error) { worker.writeStatus({ id: "bridge", phase: "failed", result: "failed", error: error.message }); }
+    process.once("beforeExit", () => {
+      const status = JSON.parse(require("node:fs").readFileSync(worker.STATUS_FILE));
+      process.stdout.write(JSON.stringify({ status }));
+    });
+  `);
+  assert.deepEqual(status, { id: "bridge", phase: "failed", result: "failed", error: "Could not launch PUI quit worker" });
+});
+
+test("unconfirmed Windows Quit refuses new work or unknown activity after the response delay", async t => {
+  const previous = process.exitCode;
+  t.after(() => { process.exitCode = previous; });
+  for (const desktop of [true, false]) for (const busy of [true, false]) {
+    const events = [];
+    let status;
+    await quitPiWebCommand({
+      platform: "win32",
+      sleepMs: ms => events.push(ms),
+      writeStatus: value => { status = value; },
+      fetch: async () => {
+        events.push("activity");
+        if (!busy) throw new Error("activity unavailable");
+        return { ok: true, json: async () => ({ runningSessionIds: [], subagentsActiveSessionIds: ["started"] }) };
+      },
+      piWebLaunchSpec: () => desktop ? { file: "PUI.exe", args: ["--quit"] } : null,
+      runLauncher: async () => { events.push("desktop stop"); return { code: 0 }; },
+      stopManagedPiWeb: () => events.push("web stop"),
+    });
+    assert.deepEqual(events, [1500, "activity"]);
+    assert.equal(status.result, "failed");
+    assert.match(status.error, busy ? /active.*again/i : /activity unavailable/);
+    assert.equal(process.exitCode, 1);
+  }
+});
+
+test("Windows quit delegates to Desktop or stops managed Web without launching a server", async () => {
+  for (const desktop of [true, false]) for (const confirmed of [false, true]) {
+    const events = [];
+    await quitPiWebCommand({
+      platform: "win32", writeStatus: (s) => events.push(s.result || s.phase),
+      sleepMs: (ms) => events.push(ms),
+      confirmed,
+      fetch: async () => {
+        events.push("activity");
+        return { ok: true, json: async () => ({ runningSessionIds: [], subagentsActiveSessionIds: [] }) };
+      },
+      piWebLaunchSpec: ({ action }) => {
+        assert.equal(action, "quit");
+        return desktop ? { file: "PUI.exe", args: ["--quit"] } : null;
+      },
+      runLauncher: async (spec) => {
+        events.push(spec.args[0]);
+        return runLauncher({ ...spec, file: process.execPath, args: ["-e",
+          `process.exit(process.env.PUI_QUIT_REQUIRE_IDLE === "${confirmed ? "0" : "1"}" ? 0 : 1)`] });
+      },
+      stopManagedPiWeb: (options) => events.push(["stop", options.requireIdle]),
+    });
+    assert.deepEqual(events, [1500, "quitting", ...(confirmed ? [] : ["activity"]), desktop ? "--quit" : ["stop", !confirmed], "quit"]);
+  }
+});
+
+test("Windows restart fails when the desktop command fails even if the old backend answers", async (t) => {
+  const before = process.exitCode;
+  t.after(() => { process.exitCode = before; });
+  const statuses = [];
+  await restartPiWebCommand({
+    platform: "win32",
+    sleepMs: () => {}, writeStatus: s => statuses.push(s),
+    piWebLaunchSpec: ({ action }) => ({ file: "PUI.exe", args: ["--" + action], stopsExisting: true }),
+    relaunchPiWeb: async spec => ({ ok: false, attempts: [{ command: "PUI.exe " + spec.args[0], code: 1 }] }),
+    piWebHealthy: async () => true,
+  });
+  assert.equal(statuses.at(-1).result, "failed");
+  assert.match(statuses.at(-1).error, /PUI.exe --restart exited 1/);
+});
+
+test("Windows managed stop follows only npm's Playwright shell to MCP and Chrome", { skip: process.platform !== "win32" }, () => {
+  // Exercise the installed PowerShell walker with a synthetic snapshot and no live process handles.
+  const source = fs.readFileSync(updaterModulePath, "utf8");
+  const walker = source.match(/function Get-NodeScript\b[\s\S]*?(?=\$pairs = @\(\))/)[0];
+  const args = require("../stack.json").mcp.args.map(arg => arg.replaceAll("'", "''"));
+  const script = String.raw`
+    $ErrorActionPreference = 'Stop'
+    ${walker}
+    function Get-VerifiedHandle($row) { if ($row.ProcessId -ne 10) { $row.ProcessId } }
+    function Row($id, $name, $line) {
+      @{ ProcessId = $id; Name = $name; CommandLine = $line; CreationDate = $id }
+    }
+    $cmd = 'C:\Windows\System32\cmd.exe /d /s /c playwright-mcp ${args.slice(2).join(" ")}'
+    $cli = '"node" "C:\npm cache\node_modules\.bin\..\@playwright\mcp\cli.js" ${args.slice(2).join(" ")}'
+    $npx = 'node "C:\Program Files\nodejs\node_modules\npm\bin\npx-cli.js" '
+    $byParent = @{
+      '1' = @(Row 2 node.exe ($npx + '${args.join(" ")}'))
+      '2' = @(
+        Row 3 cmd.exe $cmd
+        Row 6 cmd.exe ($cmd + ' & other-command')
+        Row 7 chrome.exe 'chrome.exe'
+        Row 10 cmd.exe $cmd
+      )
+      '3' = @(
+        Row 4 node.exe $cli
+        Row 8 chrome.exe 'chrome.exe'
+        Row 9 cmd.exe 'cmd /c other-command'
+      )
+      '4' = @(Row 5 chrome.exe 'chrome.exe --headless')
+      '10' = @(Row 11 node.exe $cli)
+    }
+    Get-Workload (Row 1 node.exe 'server') 'server'
+    # cross-spawn quotes each argument passed through npx.cmd to Node.
+    $byParent['0'] = @(Row 1 cmd.exe 'cmd.exe /d /s /c "npx.cmd ${args.map(arg => `^"${arg}^"`).join(" ")}"')
+    $byParent['1'] = @(
+      Row 2 node.exe ($npx + '"${args.join('" "')}"')
+      Row 12 node.exe ($npx + '"${args.join(" ")}"')
+      Row 13 node.exe ($npx + '"${args.join('" "')}" "--extra"')
+    )
+    Get-Workload (Row 0 node.exe 'server') 'server'
+  `;
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\s+/).map(Number), [5, 4, 3, 2, 5, 4, 3, 2, 1]);
+});
+
+test("Windows managed stop protects other servers, standalone Pi and detached workers",
+  { skip: process.platform !== "win32" }, t => managedStopFixture(t, false));
+test("Windows unconfirmed Quit rechecks main and subagent activity before stopping any verified process",
+  { skip: process.platform !== "win32" }, t => managedStopFixture(t, true));
+
+async function managedStopFixture(t, requireIdle) {
+  const appData = fs.mkdtempSync(path.join(os.tmpdir(), "pui controlled stop "));
+  const listener = require("node:net").createServer();
+  await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
+  t.after(() => listener.close());
+  const port = listener.address().port;
+  const root = path.join(appData, "npm", "node_modules", "@agegr", "pi-web");
+  const launcher = path.join(root, "bin", "pi-web.js");
+  const next = path.join(root, "node_modules", "next", "dist", "bin", "next");
+  const detached = path.join(appData, ".pi", "agent", "extensions", "pui-update", "updater.js");
+  const pi = path.join(appData, "node_modules", "@earendil-works", "pi-coding-agent", "cli.js");
+  const mcp = path.join(appData, "node_modules", "@playwright", "mcp", "cli.js");
+  const report = path.join(appData, "project", "report.js");
+  const ready = path.join(appData, "ready.json");
+  const children = [];
+  t.after(async () => {
+    for (const child of children) if (child.exitCode === null && !child.signalCode) child.kill();
+    await new Promise(resolve => setTimeout(resolve, 250));
+    fs.rmSync(appData, { recursive: true, force: true });
+  });
+  for (const file of [launcher, next, detached, pi, mcp, report]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'setInterval(() => { if (!require("fs").existsSync(__filename)) process.exit() }, 200); setTimeout(() => process.exit(), 60000)');
+  }
+  // Avoid libuv's Windows job teardown. Exercise explicit stop and exclusion
+  // of processes that really can survive their parent (like the update worker).
+  fs.writeFileSync(next, [
+    'const attempt = () => require("node:http").createServer((req, res) => {',
+    'if (req.url !== "/api/agent/running") return res.writeHead(404).end();',
+    'const activity = require("fs").readFileSync(' + JSON.stringify(ready + ".activity") + ', "utf8");',
+    'res.writeHead(activity ? 200 : 503, {"Content-Type":"application/json"}).end(activity || "fixture error body");',
+    '}).on("error", err => {',
+    'if (err.code !== "EADDRINUSE") throw err; setTimeout(attempt, 50);',
+    '}).listen(Number(process.argv[4]), "127.0.0.1", () => require("fs").writeFileSync(' + JSON.stringify(ready + ".listening") + ', "ready"));',
+    'attempt();',
+    'const spawn = (...args) => require("node:child_process").spawn(process.execPath, args, { stdio: "ignore", detached: true, windowsHide: true }).pid;',
+    'require("fs").writeFileSync(' + JSON.stringify(ready) + ', JSON.stringify([process.pid,',
+    'spawn(' + JSON.stringify(detached) + ', "quit"), spawn(' + JSON.stringify(pi) + '),',
+    'spawn(' + JSON.stringify(report) + ', "--package", "@playwright/mcp", "--headless", "--isolated"),',
+    'spawn(' + JSON.stringify(mcp) + ', "--headless", "--browser", "chrome", "--isolated")]));',
+    'setTimeout(() => process.exit(), 60000);',
+  ].join("\n"));
+  fs.writeFileSync(launcher, [
+    'if (process.argv[2] === "--no-open") require("child_process").spawn(process.execPath,',
+    '[' + JSON.stringify(next) + ', "start", "-p", "' + port + '", "-H", "127.0.0.1"], { stdio: "ignore", detached: true, windowsHide: true });',
+    'setTimeout(() => process.exit(), 60000);',
+  ].join("\n"));
+  children.push(spawn(process.execPath, [launcher, "--no-open"], { windowsHide: true }));
+  children.push(spawn(process.execPath, [launcher, "--port", "39858"], { windowsHide: true }));
+  for (let i = 0; i < 100 && !fs.existsSync(ready); i++) await new Promise(resolve => setTimeout(resolve, 50));
+  const [server, worker, standalone, unrelated, browserServer] = JSON.parse(fs.readFileSync(ready, "utf8"));
+  const alive = pid => { try { return process.kill(pid, 0); } catch { return false; } };
+  for (const pid of [server, worker, standalone, unrelated, browserServer]) assert.equal(alive(pid), true);
+  assert.throws(() => stopManagedPiWeb({ appData, port }), /occupied/i);
+  assert.equal(alive(server), true);
+  assert.equal(alive(children[0].pid), true);
+  await new Promise(resolve => listener.close(resolve));
+  for (let i = 0; i < 100 && !fs.existsSync(ready + ".listening"); i++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(fs.existsSync(ready + ".listening"));
+  if (requireIdle) {
+    // Activity may have changed since the quit worker's earlier idle check.
+    for (const [activity, expected, code] of [
+      [{ runningSessionIds: ["new"], subagentsActiveSessionIds: [] }, /active work/i, 75],
+      [{ runningSessionIds: [], subagentsActiveSessionIds: ["new"] }, /active work/i, 75],
+      [{ runningSessionIds: [] }, /invalid activity/i],
+      [null, /503/],
+    ]) {
+      fs.writeFileSync(ready + ".activity", activity ? JSON.stringify(activity) : "");
+      assert.throws(() => stopManagedPiWeb({ appData, port, requireIdle: true }), error =>
+        expected.test(error.message) && error.exitCode === code);
+      for (const pid of [children[0].pid, server, browserServer]) assert.equal(alive(pid), true);
+    }
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.8.11" }));
+    fs.writeFileSync(ready + ".activity", JSON.stringify({ runningSessionIds: ["legacy"] }));
+    assert.throws(() => stopManagedPiWeb({ appData, port, requireIdle: true }), { exitCode: 75 });
+    fs.writeFileSync(ready + ".activity", JSON.stringify({ runningSessionIds: [], subagentsActiveSessionIds: [] }));
+    stopManagedPiWeb({ appData, port, requireIdle: true });
+  } else {
+    fs.writeFileSync(ready + ".activity", JSON.stringify({ runningSessionIds: ["busy"], subagentsActiveSessionIds: [] }));
+    stopManagedPiWeb({ appData, port });
+  }
+  assert.equal(alive(children[0].pid), false);
+  assert.equal(alive(server), false);
+  assert.equal(alive(browserServer), false);
+  assert.equal(alive(children[1].pid), true);
+  assert.equal(alive(worker), true);
+  assert.equal(alive(standalone), true);
+  assert.equal(alive(unrelated), true);
+}
+
+test("recorded Web without autostart can start hidden without editing Startup", { skip: process.platform !== "win32" }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui web & no startup ' "));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const launcherVbs = path.join(root, "pui-piweb.vbs");
+  const piWebCmd = path.join(root, "pi-web.cmd");
+  const marker = path.join(root, "result.txt");
+  fs.writeFileSync(piWebCmd, `@echo off\r\n> "${marker}" echo ARGS=%* ENV=%PI_WEB_SKIP_VERSION_CHECK%\r\n`);
+  const options = { platform: "win32", localAppData: root, piWebCmd, launcherVbs };
+  assert.throws(() => piWebLaunchSpec(options), /hidden launcher is missing/);
+  fs.mkdirSync(path.join(root, "PUI"));
+  fs.writeFileSync(path.join(root, "PUI", "app-mode.json"), JSON.stringify({mode:"Web", revision:0, files:{}, shortcuts:{}}));
+  const spec = piWebLaunchSpec({ ...options, action: "restart" });
+  assert.equal(spec.stopsExisting, false);
+  const result = await runLauncher(spec);
+  assert.equal(result.code, 0, result.stderr);
+  for (let attempt = 0; attempt < 30 && !fs.existsSync(marker); attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(fs.readFileSync(marker, "utf8").trim(), "ARGS=--no-open ENV=1");
+  assert.equal(fs.existsSync(launcherVbs), false);
+  fs.writeFileSync(launcherVbs, "modified");
+  assert.throws(() => piWebLaunchSpec(options), /hidden launcher is modified/);
+});
+
+test("Windows legacy hidden launcher allows exactly one LF or CRLF separator", () => {
+  const piWebCmd = path.join("appdata", "pi-web.cmd");
+  const launcherVbs = "pui-piweb.vbs";
+  const spec = separator => piWebLaunchSpec({
+    platform: "win32", localAppData: "appdata", piWebCmd, launcherVbs,
+    existsSync: () => true,
+    readFileSync: () => `Set WshShell = CreateObject("WScript.Shell")${separator}WshShell.Run "cmd /c set PI_WEB_SKIP_VERSION_CHECK=1&&""${piWebCmd}"" --no-open", 0, False`,
+  });
+  for (const separator of ["\r\n", "\n"]) assert.deepEqual(spec(separator).args, [launcherVbs]);
+  for (const separator of ["\n\n", "\r\r\n", "\r"]) assert.throws(() => spec(separator), /hidden launcher is modified/);
 });
 
 test("Windows relaunch executes a spaced absolute command through the hidden VBS", { skip: process.platform !== "win32" }, async (t) => {
@@ -875,7 +1291,7 @@ test("Windows relaunch executes a spaced absolute command through the hidden VBS
   const marker = path.join(root, "result.txt");
   fs.writeFileSync(piWebCmd, `@echo off\r\n> "${marker}" echo ARGS=%* ENV=%PI_WEB_SKIP_VERSION_CHECK%\r\n`);
   fs.writeFileSync(launcherVbs, `Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.Run "cmd /c set PI_WEB_SKIP_VERSION_CHECK=1&&""${piWebCmd}"" --no-open", 0, False`);
-  const spec = piWebLaunchSpec({ platform: "win32", piWebCmd, launcherVbs, existsSync: (p) => p === piWebCmd || p === launcherVbs });
+  const spec = piWebLaunchSpec({ platform: "win32", localAppData: root, piWebCmd, launcherVbs, existsSync: (p) => p === piWebCmd || p === launcherVbs });
   const result = spawnSync(spec.file, spec.args, { windowsHide: true });
   assert.equal(result.status, 0);
   for (let attempt = 0; attempt < 30 && !fs.existsSync(marker); attempt += 1) {
@@ -887,10 +1303,11 @@ test("Windows relaunch executes a spaced absolute command through the hidden VBS
 test("Windows relaunch rejects a missing or modified hidden launcher", () => {
   const piWebCmd = path.join("appdata", "npm", "pi-web.cmd");
   const launcherVbs = path.join("appdata", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "pui-piweb.vbs");
-  assert.throws(() => piWebLaunchSpec({ platform: "win32", appData: "appdata", existsSync: () => false }), /launcher is missing.*pi-web\.cmd/i);
+  assert.throws(() => piWebLaunchSpec({ platform: "win32", appData: "appdata", localAppData: "appdata", existsSync: () => false }), /launcher is missing.*pi-web\.cmd/i);
   assert.throws(() => piWebLaunchSpec({
     platform: "win32",
     appData: "appdata",
+    localAppData: "appdata",
     existsSync: (p) => p === piWebCmd || p === launcherVbs,
     readFileSync: () => "modified",
   }), /hidden launcher is modified/i);
@@ -908,11 +1325,9 @@ test("staged script failures retain output in the transaction log and surface th
 });
 
 test("restart relaunch delegates stop+start to the service manager when autostart is managed", () => {
-  const plist = path.join("/home/u", "Library", "LaunchAgents", "com.pui.piweb.plist");
-  const mac = piWebLaunchSpec({ platform: "darwin", home: "/home/u", uid: 501, existsSync: (p) => p === plist });
-  assert.equal(mac.file, "launchctl");
-  assert.deepEqual(mac.args, ["kickstart", "-k", "gui/501/com.pui.piweb"]);
-  assert.equal(mac.stopsExisting, true);
+  for (const registered of [true, false]) {
+    assert.throws(() => piWebLaunchSpec({ platform: "darwin", home: "/home/u", uid: 501, existsSync: () => registered }), /verified runtime/);
+  }
 
   const unit = path.join("/home/u", ".config", "systemd", "user", "pui-piweb.service");
   const linux = piWebLaunchSpec({ platform: "linux", home: "/home/u", existsSync: (p) => p === unit });
@@ -929,10 +1344,7 @@ test("restart relaunch falls back to a detached pi-web spawn on unmanaged POSIX 
 });
 
 test("restart relaunch records the supervisor recovery command for a booted-out job", () => {
-  const plist = path.join("/home/u", "Library", "LaunchAgents", "com.pui.piweb.plist");
-  const mac = piWebLaunchSpec({ platform: "darwin", home: "/home/u", uid: 501, existsSync: (p) => p === plist });
-  assert.deepEqual(mac.recovery, { file: "launchctl", args: ["load", plist] });
-
+  // Darwin's verified booted-out recovery is exercised in pui-mac-runtime.test.js.
   const unit = path.join("/home/u", ".config", "systemd", "user", "pui-piweb.service");
   const linux = piWebLaunchSpec({ platform: "linux", home: "/home/u", existsSync: (p) => p === unit });
   assert.deepEqual(linux.recovery, { file: "systemctl", args: ["--user", "start", "pui-piweb"] });
@@ -943,7 +1355,6 @@ test("unmanaged and Windows relaunches keep no supervisor recovery", () => {
   assert.equal(unmanaged.recovery, null);
   // `pi-web --no-open` serves in the foreground, so this launcher stays fire-and-forget.
   assert.equal(unmanaged.detached, true);
-  assert.equal(piWebLaunchSpec({ platform: "darwin", home: "/home/u", uid: 501, existsSync: () => false }).recovery, null);
 
   const piWebCmd = path.join("appdata", "npm", "pi-web.cmd");
   const launcherVbs = path.join("appdata", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "pui-piweb.vbs");
@@ -951,6 +1362,7 @@ test("unmanaged and Windows relaunches keep no supervisor recovery", () => {
   const windows = piWebLaunchSpec({
     platform: "win32",
     appData: "appdata",
+    localAppData: "appdata",
     existsSync: (p) => p === piWebCmd || p === launcherVbs,
     readFileSync: () => expectedVbs,
   });
@@ -1048,6 +1460,7 @@ test("relaunch recovers when the supervisor launcher cannot be spawned at all", 
 test("Pi Web relaunch hands its launch diagnostics to the caller after the health gate", async () => {
   const events = [];
   const result = await ensurePiWebRunning({
+    platform: "linux",
     piWebHealthy: async () => { events.push("health"); return false; },
     relaunchPiWeb: async () => {
       events.push("relaunch");
@@ -1059,6 +1472,7 @@ test("Pi Web relaunch hands its launch diagnostics to the caller after the healt
   assert.equal(result.attempts[0].code, 113);
 
   const healthy = await ensurePiWebRunning({
+    platform: "linux",
     piWebHealthy: async () => true,
     relaunchPiWeb: async () => { throw new Error("a healthy Pi Web must not be relaunched"); },
   });
@@ -1070,6 +1484,7 @@ test("restart failure records the launcher diagnostics in the status file", asyn
   t.after(() => { process.exitCode = previousExitCode; });
   const statuses = [];
   await restartPiWebCommand({
+    platform: "linux",
     writeStatus: (status) => statuses.push(status),
     piWebLaunchSpec: () => ({ file: "launchctl", args: ["kickstart", "-k", "gui/501/com.pui.piweb"], stopsExisting: true, recovery: { file: "launchctl", args: ["load", "/home/u/Library/LaunchAgents/com.pui.piweb.plist"] } }),
     relaunchPiWeb: async () => ({
@@ -1093,6 +1508,7 @@ test("restart failure reports every failed attempt including a spawn error", asy
   t.after(() => { process.exitCode = previousExitCode; });
   const statuses = [];
   await restartPiWebCommand({
+    platform: "linux",
     writeStatus: (status) => statuses.push(status),
     piWebLaunchSpec: () => ({ file: "systemctl", args: ["--user", "restart", "pui-piweb"], stopsExisting: true, recovery: { file: "systemctl", args: ["--user", "start", "pui-piweb"] } }),
     relaunchPiWeb: async () => ({
@@ -1114,6 +1530,7 @@ test("restart failure reports every failed attempt including a spawn error", asy
 test("restart success reports restarted without a failure status", async () => {
   const statuses = [];
   await restartPiWebCommand({
+    platform: "linux",
     writeStatus: (status) => statuses.push(status),
     piWebLaunchSpec: () => ({ file: "launchctl", args: ["kickstart", "-k", "gui/501/com.pui.piweb"], stopsExisting: true, recovery: { file: "launchctl", args: ["load", "/home/u/Library/LaunchAgents/com.pui.piweb.plist"] } }),
     relaunchPiWeb: async () => ({ ok: true, attempts: [{ command: "launchctl kickstart -k gui/501/com.pui.piweb", code: 0, signal: null, stderr: "" }] }),

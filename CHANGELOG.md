@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.5.0
+
+- PUI now builds a native app locally on [Windows](docs/windows.md) with WebView2 and on [macOS](docs/macos.md) with Swift and WebKit. The app stays open across browser restarts. On Windows it has its own WebView2 profile and adapts to each monitor’s display scale.
+- New installs on Windows and macOS default to Desktop. Upgrades automatically switch to Desktop when no mode is saved. The update log explains the switch and the Web mode option.
+- Installs and updates reuse a verified matching app. Each new Windows build automatically downloads and verifies the WebView2 SDK (about 9.4 MB) from NuGet.
+- If a build is needed and local Desktop prerequisites are missing or unsupported, PUI warns and saves Web mode for future updates. Download, build, signing or verification errors stop setup.
+- PUI can switch between Desktop and Web or repair the app and login settings without reinstalling Pi or changing packages, Pi settings or sessions.
+- Desktop and browser clients share one Pi Web server. Autostart launches it silently at login, and upgrades preserve disabled autostart. Opening the app starts the server if needed and opens or focuses a single window.
+- Closing either desktop window leaves work running, as does Command-Q on macOS. On Windows and macOS, **Quit PUI** asks before interrupting active work, stops the server for all clients and closes the desktop window.
+- Windows restarts now use the saved app mode. On macOS, PUI can start and restart Pi Web even when login startup is disabled. Restart checks server health before reporting success.
+- Windows and macOS verify which process owns the Pi Web port before shutdown. Installs and updates defer shutdown if new work starts. PUI can recover interrupted changes to the app and login settings without overwriting conflicting edits.
+- Pi Web shows the installed PUI version in the new-session heading and blocks cross-origin browser requests to update, restart or quit PUI.
+- On Windows and macOS, if another tab clears the update result, tabs that detect the target version restore Restart and Quit and offer **Reload PUI** without claiming the update succeeded.
+- Doctor checks the saved mode, login settings, desktop app files and revision, and Windows shortcuts. Uninstall removes verified app and login files while preserving modified shortcuts, modified Mac apps and the Windows WebView2 profile.
+- Pi now [runs tool calls in order](docs/patches.md#tool-call-ordering) when a response uses the built-in `write`, `edit`, `bash` or `powershell` tool. This keeps tests from starting before an earlier edit finishes. Independent reads can still run in parallel.
+
 ## v1.4.1
 
 - By default, the same model [reviews proposed goal completion](docs/patches.md#goal-completion-review) in the current session before the final report. Review and repairs count against the goal budget. The optional final report can incur a separate charge.

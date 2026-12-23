@@ -1,6 +1,8 @@
 # PUI components
 
-PUI is a composition profile with no separate runtime process, daemon, persistent control directory, retained checkout, or Pi fork. A small installed update extension records the certified PUI version and composition, while an exact-version Pi Web patch provides app-level discovery and explicit update controls.
+PUI is a composition profile for vanilla Pi. It requires no separate resident PUI service, retained checkout, or Pi fork. Optional Desktop mode runs a native host process on [Windows](windows.md) (WebView2) or [macOS](macos.md) (WebKit). Closing its window leaves the shared Pi Web server running.
+
+A small installed update extension records the certified PUI version and composition, while an exact-version Pi Web patch provides app-level discovery and explicit update controls.
 
 PUI-managed configuration, build overrides, and patch ownership are documented in [patches.md](patches.md).
 
@@ -37,6 +39,7 @@ PUI/
 |-- stack.json                 managed package and configuration metadata
 |-- package.json               test commands
 |-- assets/icons/              committed browser, PWA, and Apple icons
+|-- desktop/                   Windows and macOS host sources
 |-- assets/pui-update-client.js update-card client
 |-- assets/pui-session-broker.cjs Pi Web session broker sidecar
 |-- extensions/pui-update/     installed update extension source
@@ -52,9 +55,18 @@ PUI/
 |   |-- pui-branding.js        Pi Web text, metadata, and footer-layout override
 |   |-- pui-icons.js           icon installer and restorer
 |   |-- pui-release.js         exact release and checkpoint validation
+|   |-- pui-app-mode.js        Windows app ownership and transactions
+|   |-- pui-app-mode.ps1       Windows mode selection and shortcuts
+|   |-- pui-desktop-build.ps1  WebView2 SDK verification and local build
+|   |-- pui-windows-runtime.ps1 Windows lifecycle lock and Pi Web control
+|   |-- pui-mac-build.js       local Swift build, signing and runtime check
+|   |-- pui-mac-app-mode.js    macOS app and LaunchAgent transactions
 |   |-- pui-updater.js         shared transaction and rollback worker
 |   |-- pui-update-extension.js installed identity ownership helper
+|   |-- pui-update-bridge.cjs  Pi Web update, restart and quit handlers
 |   |-- pui-web-integration.js exact Pi Web bridge patch helper
+|   |-- pui-repository-skills.js repository skill discovery patch
+|   |-- pui-skill-loader-extension.js skill-loader extension ownership helper
 |   |-- pui-background-tasks-patch.js task guidance, isolation and termination reporting
 |   |-- pui-package-patch.js shared package backup, ownership and restore logic
 |   |-- pui-web-access-patch.js per-provider search queues and quota cooldown
@@ -72,13 +84,14 @@ PUI/
 |   |-- pui-native-check.js    node-pty verification and rebuild helper
 |   `-- recolor-icons.cjs      icon regeneration utility
 |-- install.*, update.*        setup and update entry points
+|-- restart.ps1, restart.sh    restart the installed Pi Web server
 |-- doctor.*, uninstall.*      diagnostics and removal entry points
 |-- tests/                     Node test suites
 |-- docs/                      platform and verification references
 `-- .github/workflows/         static and integration checks
 ```
 
-The `.sh` scripts share behavior across macOS and Linux except for LaunchAgent and systemd integration. PowerShell provides the matching Windows workflow.
+The `.sh` scripts support macOS and Linux. macOS offers Desktop and Web modes with a LaunchAgent. Linux uses the browser or PWA with systemd. PowerShell provides Desktop and Web modes on Windows.
 
 ## Validation
 
@@ -88,7 +101,7 @@ Run the complete Node suite with:
 npm test
 ```
 
-CI also parses every PowerShell script, runs `bash -n` on every shell entry point on macOS and Linux, and executes a scheduled clean Linux installation twice to check idempotency. Manual checks that require a live model, upstream service, or desktop browser are recorded in [upstream-verification.md](upstream-verification.md).
+CI syntax checks cover four entry points on each platform — install, update, uninstall and doctor. The workflow uses the PowerShell parser on Windows and `bash -n` on macOS and Linux. The restart scripts are outside those parse steps. A scheduled Linux job runs the installer twice to check idempotency. See [upstream verification](upstream-verification.md) for native host and manual release checks.
 
 ## Minimum Node.js version
 

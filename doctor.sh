@@ -186,13 +186,24 @@ else
 fi
 node "$SCRIPT_DIR/lib/pui-web-integration.js" verify "$SCRIPT_DIR" "$PIWEB_ROOT" >/dev/null 2>&1 && status_line "PUI update bridge" "PASS" "Pi Web $(jget upstream.gui.version)" || status_line "PUI update bridge" "FAIL" "missing or mismatched"
 
+APP_MODE=Web
 AUTOSTART_REGISTERED=0
 if [ "$OS_NAME" = "macOS" ]; then
+  if APP_MODE="$(node "$SCRIPT_DIR/lib/pui-mac-app-mode.js" verify)"; then
+    status_line "app mode" "PASS" "$APP_MODE"
+  else
+    status_line "app mode" "FAIL" "check PUI app files, revision and LaunchAgent"
+  fi
   PLIST_LABEL="com.pui.piweb"
+  MAC_RUNTIME="$(node "$SCRIPT_DIR/lib/pui-updater.js" inspect-mac)" || MAC_RUNTIME=failed
   if LAUNCH_INFO="$(launchctl print "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null)"; then
     AUTOSTART_REGISTERED=1
-    status_line "autostart registration" "PASS" "$PLIST_LABEL loaded"
-    if printf '%s\n' "$LAUNCH_INFO" | grep -q "state = running"; then
+    if [ "$MAC_RUNTIME" = loaded ]; then
+      status_line "autostart registration" "PASS" "$PLIST_LABEL loaded"
+    else
+      status_line "autostart registration" "FAIL" "could not verify $PLIST_LABEL and its listener"
+    fi
+    if [ "$MAC_RUNTIME" = loaded ] && printf '%s\n' "$LAUNCH_INFO" | grep -q "state = running"; then
       status_line "autostart runtime" "PASS" "state=running"
     else
       LAUNCH_STATE="$(printf '%s\n' "$LAUNCH_INFO" | sed -n 's/^[[:space:]]*state = //p' | head -1)"
@@ -223,7 +234,13 @@ else
   status_line "autostart runtime" "NOT CHECKED" ""
 fi
 
-if curl -sf --max-time 5 "$PIWEB_URL" >/dev/null 2>&1; then
+if [ "$OS_NAME" = "macOS" ]; then
+  case "$MAC_RUNTIME" in
+    loaded|detached) status_line "Pi Web health" "PASS" "verified listener and bridge" ;;
+    stopped) status_line "Pi Web health" "WARN" "not running on $PIWEB_URL" ;;
+    *) status_line "Pi Web health" "FAIL" "check LaunchAgent, listener and bridge on $PIWEB_URL" ;;
+  esac
+elif curl -sf --max-time 5 "$PIWEB_URL" >/dev/null 2>&1; then
   status_line "Pi Web health" "PASS" "HTTP 200"
 elif [ "$AUTOSTART_REGISTERED" -eq 1 ]; then
   status_line "Pi Web health" "FAIL" "managed service did not answer on $PIWEB_URL"
@@ -231,6 +248,8 @@ else
   status_line "Pi Web health" "WARN" "not running on $PIWEB_URL"
 fi
 
-status_line "PWA status" "USER ACTION REQUIRED" "verify browser install manually"
+if [ "$APP_MODE" = Web ] || [ "$APP_MODE" = Legacy ]; then
+  status_line "PWA status" "USER ACTION REQUIRED" "verify browser install manually"
+fi
 if [ "$FAILS" -gt 0 ]; then exit 1; fi
 exit 0

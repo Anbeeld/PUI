@@ -342,8 +342,8 @@ async function main() {
 
     const webManifest = JSON.parse(fs.readFileSync(path.join(piWebRoot, patch.MANIFEST), "utf8"));
     const standaloneManifest = JSON.parse(fs.readFileSync(path.join(piAgentRoot, patch.MANIFEST), "utf8"));
-    assert.equal(Object.keys(webManifest.files).length, 16);
-    assert.equal(Object.keys(standaloneManifest.files).length, 5);
+    assert.equal(Object.keys(webManifest.files).length, 19);
+    assert.equal(Object.keys(standaloneManifest.files).length, 8);
     const webAgent = path.resolve(path.dirname(manifestTarget(piWebRoot, webManifest, "web-export-module")), "../../..");
     for (const [root, mode] of [[webAgent, "web"], [piAgentRoot, "sdk"], [piAgentRoot, "cli"]]) {
       const check = spawnSync(process.execPath, [path.join(__dirname, "verify-repository-skills.js"), root, mode], { stdio: "inherit" });
