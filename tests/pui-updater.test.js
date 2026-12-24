@@ -2164,3 +2164,201 @@ test("detached restart and quit workers write failed status when lock acquisitio
     assert.match(status.error || "", /already in progress/);
   }
 });
+
+test("cancelGateFile validates transaction IDs against path traversal and stays in tmpdir", () => {
+  const { cancelGateFile } = require(updaterModulePath);
+  assert.equal(typeof cancelGateFile, "function");
+  for (const bad of ["", ".", "..", "../escape", "a/b", "a\\b", "id with spaces", null, 123]) {
+    assert.throws(() => cancelGateFile(bad), /invalid.*transaction/i);
+  }
+  const gate = cancelGateFile("1700000000000-4242");
+  assert.equal(path.dirname(gate), os.tmpdir());
+  assert.match(path.basename(gate), /1700000000000-4242/);
+});
+
+test("runTransaction publishes cancellable true for preparing/waiting and false for installing/verifying/restoring", async (t) => {
+  const { cancelGateFile } = require(updaterModulePath);
+  const successStatuses = [];
+  const successId = `tx-cancellable-ok-${process.pid}-${Date.now()}`;
+  const successGate = cancelGateFile(successId);
+  t.after(() => { try { fs.unlinkSync(successGate); } catch {} });
+
+  await runTransaction({
+    current: "1.0.0",
+    target: "1.1.0",
+    cancelGateFile: successGate,
+    prepare: async () => {},
+    waitForIdle: async () => {},
+    standaloneBusy: async () => false,
+    apply: async () => {},
+    validate: async () => {},
+    rollback: async () => {},
+    writeStatus: async (s) => successStatuses.push(s),
+  });
+
+  const byPhase = (list, phase) => list.find((s) => s.phase === phase);
+  assert.equal(byPhase(successStatuses, "preparing")?.cancellable, true);
+  assert.equal(byPhase(successStatuses, "waiting")?.cancellable, true);
+  assert.equal(byPhase(successStatuses, "installing")?.cancellable, false);
+  assert.equal(byPhase(successStatuses, "verifying")?.cancellable, false);
+
+  const rollbackStatuses = [];
+  const rollbackId = `tx-cancellable-rb-${process.pid}-${Date.now()}`;
+  const rollbackGate = cancelGateFile(rollbackId);
+  t.after(() => { try { fs.unlinkSync(rollbackGate); } catch {} });
+
+  const rbResult = await runTransaction({
+    current: "1.0.0",
+    target: "1.1.0",
+    cancelGateFile: rollbackGate,
+    prepare: async () => {},
+    waitForIdle: async () => {},
+    standaloneBusy: async () => false,
+    apply: async () => { throw new Error("apply failed"); },
+    validate: async () => {},
+    rollback: async () => {},
+    writeStatus: async (s) => rollbackStatuses.push(s),
+  });
+  assert.equal(rbResult.result, "rolled-back");
+  assert.equal(byPhase(rollbackStatuses, "preparing")?.cancellable, true);
+  assert.equal(byPhase(rollbackStatuses, "waiting")?.cancellable, true);
+  assert.equal(byPhase(rollbackStatuses, "installing")?.cancellable, false);
+  assert.equal(byPhase(rollbackStatuses, "restoring")?.cancellable, false);
+});
+
+test("cancelling during preparing or waiting aborts without mutating and records cancelled aborted status", async (t) => {
+  const { cancelGateFile, requestCancel } = require(updaterModulePath);
+
+  for (const cancelDuring of ["preparing", "waiting-idle", "waiting-standalone"]) {
+    const txId = `tx-cancel-${cancelDuring}-${process.pid}-${Date.now()}`;
+    const gate = cancelGateFile(txId);
+    t.after(() => { try { fs.unlinkSync(gate); } catch {} });
+    const statuses = [];
+    let applied = false;
+    let rolledBack = false;
+
+    await assert.rejects(
+      runTransaction({
+        current: "1.0.0",
+        target: "1.1.0",
+        cancelGateFile: gate,
+        busyDelayMs: 0,
+        prepare: async () => {
+          if (cancelDuring === "preparing") requestCancel(txId);
+        },
+        waitForIdle: async () => {
+          if (cancelDuring === "waiting-idle") {
+            let polls = 0;
+            await piWebIdle({
+              cancelGateFile: gate,
+              delay: async () => {
+                if (polls === 1) requestCancel(txId);
+              },
+              fetch: async () => {
+                polls += 1;
+                return { ok: true, json: async () => ({ runningSessionIds: ["s1"], subagentsActiveSessionIds: [] }) };
+              },
+            });
+          }
+        },
+        standaloneBusy: async () => {
+          if (cancelDuring === "waiting-standalone") {
+            requestCancel(txId);
+            return true;
+          }
+          return false;
+        },
+        apply: async () => { applied = true; },
+        validate: async () => {},
+        rollback: async () => { rolledBack = true; },
+        writeStatus: async (s) => statuses.push(s),
+      }),
+      /Update cancelled/,
+    );
+
+    assert.equal(applied, false, `${cancelDuring} must not mutate`);
+    assert.equal(rolledBack, false, `${cancelDuring} must not roll back`);
+    assert.equal(statuses.some((s) => s.phase === "installing"), false, `${cancelDuring} must not enter installing`);
+    const last = statuses[statuses.length - 1];
+    assert.deepEqual(last, {
+      target: "1.1.0",
+      phase: "failed",
+      result: "aborted",
+      cancelled: true,
+      error: "Update cancelled",
+    });
+  }
+});
+
+test("cancel attempt racing after commit fails and does not interrupt installation", async (t) => {
+  const { cancelGateFile, requestCancel } = require(updaterModulePath);
+  const txId = `tx-race-commit-${process.pid}-${Date.now()}`;
+  const gate = cancelGateFile(txId);
+  t.after(() => { try { fs.unlinkSync(gate); } catch {} });
+
+  let applied = false;
+  let lateCancelError = null;
+  const result = await runTransaction({
+    current: "1.0.0",
+    target: "1.1.0",
+    cancelGateFile: gate,
+    waitForIdle: async () => {},
+    standaloneBusy: async () => false,
+    apply: async () => {
+      assert.equal(fs.readFileSync(gate, "utf8").trim(), "commit");
+      try { requestCancel(txId); } catch (err) { lateCancelError = err; }
+      applied = true;
+    },
+    validate: async () => {},
+    rollback: async () => {},
+    writeStatus: async () => {},
+  });
+
+  assert.equal(applied, true);
+  assert.equal(result.result, "success");
+  assert.ok(lateCancelError, "requestCancel after commit must fail");
+  assert.match(lateCancelError.message, /can no longer be cancelled/i);
+  assert.equal(fs.readFileSync(gate, "utf8").trim(), "commit");
+});
+
+test("applyTarget checks cancel gate during preparing and cleans up gate file in finally", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-apply-cancel-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const extensionRoot = path.join(home, ".pi", "agent", "extensions", "pui-update");
+  fs.mkdirSync(extensionRoot, { recursive: true });
+  const files = {};
+  for (const name of ["index.ts", "updater.js", "pui-release.js", "pui-config.js"]) {
+    const file = path.join(extensionRoot, name);
+    fs.writeFileSync(file, `// ${name}`);
+    files[name] = require("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  }
+  const core = { owner: "PUI", schemaVersion: 1, puiVersion: "1.0.0", managed: {}, files };
+  const manifest = { ...core, identityHash: require("node:crypto").createHash("sha256").update(JSON.stringify(core)).digest("hex") };
+  fs.writeFileSync(path.join(extensionRoot, "manifest.json"), JSON.stringify(manifest));
+
+  const child = runUpdaterChild(home, `
+    const fs = require("node:fs");
+    let txId = null;
+    let gateFile = null;
+    globalThis.fetch = async () => {
+      const current = JSON.parse(fs.readFileSync(updater.STATUS_FILE, "utf8"));
+      txId = current.id;
+      gateFile = updater.cancelGateFile(txId);
+      updater.requestCancel(txId);
+      return { ok: true, json: async () => ({ tag_name: "v9.9.9", draft: false, prerelease: false }), arrayBuffer: async () => new ArrayBuffer(0) };
+    };
+    (async () => {
+      let errMsg = "";
+      try { await updater.applyTarget("9.9.9"); } catch (e) { errMsg = e.message; }
+      const finalStatus = JSON.parse(fs.readFileSync(updater.STATUS_FILE, "utf8"));
+      const gateExistsAfter = gateFile ? fs.existsSync(gateFile) : null;
+      process.stdout.write(JSON.stringify({ errMsg, finalStatus, gateExistsAfter }));
+    })();
+  `);
+  assert.match(child.errMsg, /Update cancelled/);
+  assert.equal(child.finalStatus.phase, "failed");
+  assert.equal(child.finalStatus.result, "aborted");
+  assert.equal(child.finalStatus.cancelled, true);
+  assert.equal(child.finalStatus.error, "Update cancelled");
+  assert.equal(child.gateExistsAfter, false, "cancel gate file must be cleaned up in finally");
+});

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.3
+
+- Redesigned the in-app update controls with a leftmost bottom-right update button that shows a checking spinner, brief up-to-date confirmation, and blue update-available state, paired with slim hover and persistent (`×`) tooltips, hourly background update checks, and matched crisp 16×16 icons across the update, restart, and quit buttons.
+- Replaced the bottom-right update card with a centered update modal over a dimmed non-interactive backdrop that displays 4-stage update progress (`preparing`, `waiting`, `installing`, `verifying`) and terminal outcomes.
+- Added race-safe pre-mutation update cancellation (`POST /api/app-update` with `{ action: "cancel" }`) enabled during `preparing` and `waiting` and disabled once `installing` begins.
+
 ## v1.5.2
 
 - Fixed a Windows self-update deadlock where detached rollback-guard processes inherited `spawnSync` pipe write handles and caused staged script runs to hang indefinitely. `runScript` now captures output through a temporary file in `os.tmpdir()` instead of pipes.

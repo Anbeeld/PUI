@@ -2,7 +2,7 @@
 
 This file records the upstream interfaces and live behaviors that PUI relies on. Recheck them before a release and whenever an upstream major version changes.
 
-## Managed versions for PUI 1.5.2
+## Managed versions for PUI 1.5.3
 
 | Package | Pin |
 |---|---:|
