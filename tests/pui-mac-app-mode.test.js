@@ -663,3 +663,26 @@ test("Mac uninstall with edited registration requires a stopped backend", unix, 
   assert.match(result.stderr, /Stop Pi Web/);
   assert.ok(fs.existsSync(state) && fs.existsSync(plist));
 });
+
+test("Mac running(pid) treats EPERM as a live process instead of rethrowing", t => {
+  const context = fixture(t);
+  const { home, env, state } = context;
+  const id = interruptedApply(context, "install", "Web");
+  const planFile = path.join(path.dirname(state), id, "plan.json");
+  const plan = JSON.parse(fs.readFileSync(planFile, "utf8"));
+  plan.applyPid = 424242;
+  fs.writeFileSync(planFile, JSON.stringify(plan));
+  const result = spawnSync(process.execPath, ["-e", `
+    const orig = process.kill;
+    process.kill = (pid, sig) => {
+      if (pid === 424242) { const e = new Error("EPERM"); e.code = "EPERM"; throw e; }
+      return orig.call(process, pid, sig);
+    };
+    require(process.argv[1]);
+  `, path.join(home, "lib", "pui-mac-app-mode.js"), "lock", "install", String(process.pid)], {
+    env, encoding: "utf8",
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /App transaction in progress/);
+  assert.doesNotMatch(result.stderr, /EPERM/);
+});

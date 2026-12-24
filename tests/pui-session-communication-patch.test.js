@@ -198,7 +198,7 @@ test("spawn-guard CLI reports an existing transaction guard distinctly", (t) => 
   const id = `test-${process.pid}`;
   fs.writeFileSync(path.join(temp, "pui-update.lock"), JSON.stringify({ id, pid: process.pid }));
   fs.writeFileSync(path.join(temp, "pui-update-status.json"), JSON.stringify({ id, target: "1.3.2", step: "1.3.2" }));
-  fs.writeFileSync(path.join(temp, "pui-session-communication-guard.json"), JSON.stringify({ id, pid: process.pid }));
+  fs.writeFileSync(path.join(temp, "pui-session-communication-patch-guard.json"), JSON.stringify({ id, pid: process.pid }));
   const result = spawnSync(process.execPath, [
     path.join(repoRoot, "lib", "pui-session-communication-patch.js"),
     "spawn-guard",
@@ -209,6 +209,104 @@ test("spawn-guard CLI reports an existing transaction guard distinctly", (t) => 
 
   assert.equal(result.status, 76, result.stderr || result.stdout);
   assert.match(result.stdout, /"action":"already-guarded"/);
+});
+
+test("spawn-guard does not collide with extension guard file and validates active transaction", async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-session-communication-guard-collision-"));
+  const state = path.join(temp, "snapshot");
+  const root = fixture(t);
+  fs.mkdirSync(state);
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const id = `collision-${process.pid}`;
+  const lockFile = path.join(temp, "pui-update.lock");
+  const statusFile = path.join(temp, "pui-update-status.json");
+  const patchGuardFile = path.join(temp, "pui-session-communication-patch-guard.json");
+  const extGuardFile = path.join(temp, "pui-session-communication-guard.json");
+
+  // Completed status, non-integer pid, or mismatched step must return not-needed (75).
+  for (const [lock, status] of [
+    [{ id, pid: process.pid }, { id, target: "1.3.2", step: "1.3.2", result: "success" }],
+    [{ id, pid: String(process.pid) }, { id, target: "1.3.2", step: "1.3.2" }],
+    [{ id, pid: process.pid }, { id, target: "1.3.2", step: "1.3.1" }],
+  ]) {
+    fs.writeFileSync(lockFile, JSON.stringify(lock));
+    fs.writeFileSync(statusFile, JSON.stringify(status));
+    const skipped = spawnSync(process.execPath, [
+      path.join(repoRoot, "lib", "pui-session-communication-patch.js"),
+      "spawn-guard", state, "1.3.2", root,
+    ], { encoding: "utf8", env: temporaryEnv(temp) });
+    assert.equal(skipped.status, 75, skipped.stderr || skipped.stdout);
+  }
+
+  // Extension guard file exists for the same transaction; patch guard must still start.
+  fs.writeFileSync(lockFile, JSON.stringify({ id, pid: process.pid }));
+  fs.writeFileSync(statusFile, JSON.stringify({ id, target: "1.3.2", step: "1.3.2", result: null }));
+  fs.writeFileSync(extGuardFile, JSON.stringify({ id, pid: process.pid, stateDir: path.join(temp, "ext-snap") }));
+  const started = spawnSync(process.execPath, [
+    path.join(repoRoot, "lib", "pui-session-communication-patch.js"),
+    "spawn-guard", state, "1.3.2", root,
+  ], { encoding: "utf8", env: temporaryEnv(temp) });
+  assert.equal(started.status, 0, started.stderr || started.stdout);
+  assert.match(started.stdout, /"action":"guard-started"/);
+  const owner = JSON.parse(fs.readFileSync(patchGuardFile, "utf8"));
+  assert.equal(owner.id, id);
+  assert.equal(owner.stateDir, path.resolve(state));
+  assert.equal(Number.isInteger(owner.pid), true);
+
+  for (let i = 0; i < 60 && !fs.existsSync(path.join(state, "guard-ready")); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(fs.existsSync(path.join(state, "guard-ready")), true);
+  fs.writeFileSync(statusFile, JSON.stringify({ id, target: "1.3.2", step: "1.3.2", result: "success" }));
+  for (let i = 0; i < 60 && (fs.existsSync(state) || fs.existsSync(patchGuardFile)); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(fs.existsSync(state), false);
+  assert.equal(fs.existsSync(patchGuardFile), false);
+  assert.equal(fs.existsSync(extGuardFile), true);
+});
+
+test("guardSnapshot validates initial status, honors grace period, and preserves snapshot on restore failure", (t) => {
+  const patch = require("../lib/pui-session-communication-patch.js");
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-session-communication-guard-unit-"));
+  const root = fixture(t);
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const statusFile = path.join(temp, "status.json");
+  const lockFile = path.join(temp, "lock.json");
+  const ownerFile = path.join(temp, "guard.json");
+
+  // Initial status mismatch must fail without writing guard-ready.
+  const mismatchState = path.join(temp, "mismatch");
+  fs.mkdirSync(mismatchState);
+  fs.writeFileSync(statusFile, JSON.stringify({ id: "other", target: "1.3.2", result: null }));
+  const mismatch = patch.guardSnapshot(mismatchState, root, "tx-1", { statusFile, lockFile, ownerFile, intervalMs: 20, graceMs: 100 });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.reason, "guard-status-mismatch");
+  assert.equal(fs.existsSync(path.join(mismatchState, "guard-ready")), false);
+
+  // Restore failure must preserve stateDir and return ok: false.
+  const brokenState = path.join(temp, "broken");
+  fs.mkdirSync(brokenState);
+  fs.writeFileSync(statusFile, JSON.stringify({ id: "tx-2", target: "1.3.2", result: "rolled-back" }));
+  fs.writeFileSync(ownerFile, JSON.stringify({ id: "tx-2", pid: process.pid, stateDir: path.resolve(brokenState) }));
+  const broken = patch.guardSnapshot(brokenState, root, "tx-2", { statusFile, lockFile, ownerFile, intervalMs: 20, graceMs: 50 });
+  assert.equal(broken.ok, false);
+  assert.equal(fs.existsSync(brokenState), true);
+
+  // Grace period must not restore immediately on first missing lock poll.
+  const graceState = path.join(temp, "grace");
+  patch.apply(repoRoot, root);
+  assert.equal(patch.snapshot(graceState, root).ok, true);
+  fs.writeFileSync(statusFile, JSON.stringify({ id: "tx-3", target: "1.3.2", result: null }));
+  fs.writeFileSync(ownerFile, JSON.stringify({ id: "tx-3", pid: process.pid, stateDir: path.resolve(graceState) }));
+  const start = Date.now();
+  const expired = patch.guardSnapshot(graceState, root, "tx-3", { statusFile, lockFile, ownerFile, intervalMs: 25, graceMs: 250 });
+  const elapsed = Date.now() - start;
+  assert.equal(expired.ok, true);
+  assert.equal(expired.action, "restored");
+  assert.ok(elapsed >= 200, `expected grace period wait >= 200ms, got ${elapsed}ms`);
+  assert.equal(fs.existsSync(graceState), false);
+  assert.equal(fs.existsSync(ownerFile), false);
 });
 
 test("patch rejects wrong package versions and changed anchors", (t) => {

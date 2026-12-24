@@ -589,3 +589,60 @@ test("outer worker entering recovery restores a prior desktop and permits rollba
   assert.equal(rollback.outer, null);
   command("undo", rollback.id);
 });
+
+test("running(pid) treats EPERM as a live process instead of rethrowing", t => {
+  const { tmp, interrupt } = fixture(t);
+  const { id } = interrupt("plan", "Web", 1, "install", true, false);
+  const planFile = path.join(tmp, "PUI", id, "plan.json");
+  const plan = JSON.parse(fs.readFileSync(planFile, "utf8"));
+  plan.ownerPid = 424242;
+  fs.writeFileSync(planFile, JSON.stringify(plan));
+  const result = spawnSync(process.execPath, ["-e", `
+    const orig = process.kill;
+    process.kill = (pid, sig) => {
+      if (pid === 424242) { const e = new Error("EPERM"); e.code = "EPERM"; throw e; }
+      return orig.call(process, pid, sig);
+    };
+    require(process.argv[1]);
+  `, mode, "preflight", tmp, path.join(tmp, "Programs menu"), path.join(tmp, "Startup"), path.join(tmp, "Roaming")], {
+    encoding: "utf8", env: { ...process.env, TEMP: tmp, TMP: tmp, TMPDIR: tmp, USERPROFILE: tmp, HOME: tmp },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /App change in progress/);
+  assert.doesNotMatch(result.stderr, /EPERM/);
+});
+
+test("rollback closes a running Desktop PUI.exe before restoring binary files", { skip: process.platform !== "win32" }, t => {
+  const { tmp, stage, finish, bin, manifest } = fixture(t);
+  finish(stage("Desktop", 1, "install", "false"));
+  const originalManifest = fs.readFileSync(manifest, "utf8");
+  const next = stage("auto", 3, "update");
+  const logFile = path.join(tmp, "close-log.json");
+  const result = spawnSync(process.execPath, ["-e", `
+    const cp = require("node:child_process"), fs = require("node:fs");
+    const orig = cp.spawnSync;
+    const calls = [];
+    cp.spawnSync = (file, args, opts) => {
+      calls.push({ file, args });
+      if (file === "tasklist") return { status: 0, stdout: '"PUI.exe","9999","Console","1","10,000 K"\\r\\n' };
+      if (file === "powershell.exe") return { status: 0, stdout: "" };
+      if (typeof file === "string" && file.endsWith("PUI.exe") && Array.isArray(args) && args[0] === "--close-window") {
+        calls.push({ exeBytesAtClose: fs.readFileSync(file, "utf8") });
+        return { status: 0 };
+      }
+      return orig.call(cp, file, args, opts);
+    };
+    process.on("exit", () => fs.writeFileSync(${JSON.stringify(logFile)}, JSON.stringify(calls)));
+    require(process.argv[1]);
+  `, mode, "undo", tmp, path.join(tmp, "Programs menu"), path.join(tmp, "Startup"), path.join(tmp, "Roaming"), next.id], {
+    encoding: "utf8", env: { ...process.env, TEMP: tmp, TMP: tmp, TMPDIR: tmp, USERPROFILE: tmp, HOME: tmp },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const calls = JSON.parse(fs.readFileSync(logFile, "utf8"));
+  const closeCall = calls.find(c => typeof c.file === "string" && c.file.endsWith("PUI.exe") && c.args?.[0] === "--close-window");
+  assert.ok(closeCall, "expected --close-window call on PUI.exe: " + JSON.stringify(calls));
+  const atClose = calls.find(c => "exeBytesAtClose" in c);
+  assert.equal(atClose.exeBytesAtClose, "PUI.exe3", "close-window must run before PUI.exe is overwritten");
+  assert.equal(fs.readFileSync(path.join(bin, "PUI.exe"), "utf8"), "PUI.exe1");
+  assert.equal(fs.readFileSync(manifest, "utf8"), originalManifest);
+});

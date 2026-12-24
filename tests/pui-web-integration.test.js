@@ -1598,6 +1598,81 @@ test("reconciliation replaces a certified older bridge and client even when Pi W
   assert.doesNotMatch(fs.readFileSync(path.join(root, ".next/server/app/index.html"), "utf8"), /pui-update\.js/);
 });
 
+test("Linux bridge enforces lock concurrency and origin checks on mutations", async (t) => {
+  const { bridge, lockFile } = windowsBridge(t, "linux");
+  const handlers = windowsHandlers(bridge, "linux");
+  const request = (origin, site = "same-origin") => ({
+    headers: new Headers({ host: "127.0.0.1:30141", ...(origin !== undefined && origin !== null ? { origin } : {}), ...(site ? { "sec-fetch-site": site } : {}) }),
+    json: async () => ({ target: "1.0.5" }),
+  });
+  for (const method of ["POST", "PUT", "DELETE"]) {
+    for (const origin of ["http://example.com", "null", "http://127.0.0.1:31111"]) {
+      assert.equal((await handlers[method](request(origin))).status, 403, `${method} ${origin}`);
+    }
+    assert.equal((await handlers[method](request(null, "cross-site"))).status, 403, `${method} cross-site`);
+  }
+  assert.equal((await handlers.DELETE(request(null, null))).body.acknowledged, true);
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, id: "staging" }));
+  assert.throws(() => bridge.restart(), /already in progress/);
+  await assert.rejects(bridge.startUpdate("1.0.5"), /already in progress/);
+  fs.unlinkSync(lockFile);
+  assert.equal((await bridge.startUpdate("1.0.5")).accepted, true);
+  assert.throws(() => bridge.restart(), /already in progress/);
+  await assert.rejects(bridge.startUpdate("1.0.5"), /already in progress/);
+});
+
+test("verifyIntegration detects outdated PUI version query in index.html and outdated route.js", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-verify-drift-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  piWebFixture(root);
+  const manifestFile = path.join(root, ".pui-update-integration.json");
+  const indexFile = path.join(root, ".next", "server", "app", "index.html");
+  const routeFile = path.join(root, ".next", "server", "app", "api", "app-update", "route.js");
+  applyIntegration({ repoRoot, piWebRoot: root });
+  assert.equal(verifyIntegration({ repoRoot, piWebRoot: root }).ok, true);
+
+  const resign = () => {
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
+    for (const name of Object.keys(manifest.files)) {
+      manifest.files[name] = crypto.createHash("sha256").update(fs.readFileSync(path.join(root, name))).digest("hex");
+    }
+    const { identityHash, ...core } = manifest;
+    manifest.identityHash = crypto.createHash("sha256").update(JSON.stringify(core)).digest("hex");
+    fs.writeFileSync(manifestFile, JSON.stringify(manifest));
+  };
+
+  // Simulate an older certified PUI version query string in index.html
+  const currentIndex = fs.readFileSync(indexFile, "utf8");
+  fs.writeFileSync(indexFile, currentIndex.replace(/\?pui=\d+\.\d+\.\d+/, "?pui=0.0.1"));
+  resign();
+  assert.deepEqual(verifyIntegration({ repoRoot, piWebRoot: root }), { ok: false, reason: "update-controls-outdated" });
+  applyIntegration({ repoRoot, piWebRoot: root });
+  assert.equal(verifyIntegration({ repoRoot, piWebRoot: root }).ok, true);
+
+  // Simulate an older certified route.js body
+  const currentRoute = fs.readFileSync(routeFile, "utf8");
+  fs.writeFileSync(routeFile, currentRoute.replace("PUI_UPDATE_BRIDGE_V1", "PUI_UPDATE_BRIDGE_V0"));
+  resign();
+  assert.deepEqual(verifyIntegration({ repoRoot, piWebRoot: root }), { ok: false, reason: "update-controls-outdated" });
+  applyIntegration({ repoRoot, piWebRoot: root });
+  assert.equal(verifyIntegration({ repoRoot, piWebRoot: root }).ok, true);
+});
+
+test("non-OK POST /api/app-update renders a dismissable error card", async () => {
+  const harness = appHarness(async (_url, options = {}) => {
+    if ((options.method || "GET") === "GET") return response({ currentVersion: "1.0.0", latestVersion: "1.1.0", updateAvailable: true });
+    return response({ error: "Update already in progress" }, false);
+  });
+  await settle();
+  await harness.findButton("Install").click();
+  await settle();
+  assert.match(harness.body.textContent, /Update already in progress/);
+  const close = harness.findClose();
+  assert.ok(close, "non-OK POST error card must have a close button");
+  await close.click();
+  assert.equal(harness.findClose(), null);
+});
+
 test("changed sidecars and launcher originals are preserved by apply and uninstall", (t) => {
   for (const artifact of ["pui-model-refresh.cjs", "bin/pi-web.js.pui-update-original"]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-startup-drift-"));

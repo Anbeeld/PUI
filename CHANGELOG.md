@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.5.2
+
+- Fixed a Windows self-update deadlock where detached rollback-guard processes inherited `spawnSync` pipe write handles and caused staged script runs to hang indefinitely. `runScript` now captures output through a temporary file in `os.tmpdir()` instead of pipes.
+- Fixed an outer-transaction rollback-guard filename collision in `pui-session-communication-patch`, which previously shared `pui-session-communication-guard.json` with the session-communication extension. Hardened the patch guard with a grace period, explicit owner cleanup, `status.result` checks, and `guard-status-mismatch` handling.
+- Hardened updater status, lifecycle, and bridge behavior: `writeStatus` now writes atomically via temp-file rename; `applyTarget` and `reapplyLocal` publish an initial `preparing` status and record `aborted` on early failure; `apply` and `manual` CLI commands return a non-zero exit code when an update fails or rolls back; `spawnDetached` handles child errors and missing PIDs; `restart` and `quit` publish failed status on lock errors; Linux now enforces the same cross-origin mutation checks, identity validation, and concurrency guards in the Pi Web update bridge; and update-start error banners include a close button.
+- Tightened Pi Web integration verification to check the injected `<script>` tag and route replacement content alongside manifest hashes.
+- Fixed Windows and macOS app-mode liveness checks to treat `EPERM` from `process.kill(pid, 0)` as a running process instead of throwing. On Windows, app-mode rollback now closes a running `PUI.exe` before restoring Desktop binaries.
+- Fixed rollback ordering in `update.ps1` and `update.sh` so rollback snapshots remain intact until Desktop app-mode commit succeeds, and interrupted-update Pi Web recovery reports failure accurately.
+
 ## v1.5.1
 
 - Unified PUI’s [icon artwork](docs/patches.md#icon-artwork) into a single 4×4 block `π` source (`assets/icons/logo.json` in emerald `#44A579`, coral `#E48A7A`, and yellow `#EAB65D`). `lib/generate-icons.js` now generates and verifies all web, PWA, Apple touch, and maskable PNGs (including `maskable-1024.png`) as well as the macOS Icon Composer vector (`PUI.svg`), replacing the old recoloring script.

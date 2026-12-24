@@ -17,7 +17,7 @@ const {
 test("the repository release pins every managed direct component", () => {
   const release = loadRelease(repoRoot);
   assert.deepEqual(validateRelease(release), []);
-  assert.equal(release.version, "1.5.1");
+  assert.equal(release.version, "1.5.2");
   assert.equal(release.stack.reasoningSummaryPatch.revision, 27, "Pi must serialize shell and mutation batches");
   assert.equal(release.stack.backgroundTasksPromptPatch.revision, 8, "Background tasks must support session-local cancellation");
   assert.equal(release.stack.sessionCommunicationPatch.revision, 4, "Pi Web must prepare MCP for goal prompts");

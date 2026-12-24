@@ -345,6 +345,8 @@ restore_background_patch_on_exit() {
   # restore the certified composition after this script hands control back.
   if [ "$OS_NAME" = macOS ] && [ "$MAC_LOCK" != borrowed ] && [ "$1" -ne 0 ] && [ "$status" -eq 0 ]; then
     recover_piweb_service || status=1
+  elif [ "$OS_NAME" != macOS ] && [ "$1" -ne 0 ] && [ "$status" -eq 0 ]; then
+    recover_piweb_service || status=1
   fi
   release_mac_lock
   if [ "$status" -eq 0 ]; then exit "$1"; fi
@@ -443,6 +445,30 @@ finish_update_on_exit() {
     if [ "${PUI_CAN_DEFER_IDLE:-}" = 1 ]; then reject_preflight; fi
     exit "$exit_status"
   fi
+  local linux_restore_blocked=0
+  if [ "$OS_NAME" != macOS ] && [ "$exit_status" -ne 0 ] && [ "$PIWEB_HEALTHY" -eq 1 ]; then
+    if [ "$AUTOSTART_CONFIGURED" -eq 1 ]; then
+      systemctl --user stop "$SERVICE_NAME" 2>/dev/null || linux_restore_blocked=1
+    fi
+    if piweb_running; then
+      stop_piweb_processes
+    fi
+    for _ in $(seq 1 15); do
+      piweb_running || break
+      sleep 1
+    done
+    if piweb_running; then
+      echo "  FAILED to stop rejected Pi Web before rollback; recovery snapshots retained" >&2
+      linux_restore_blocked=1
+      restore_status=1
+    else
+      PIWEB_HEALTHY=0
+      PIWEB_RECOVERY_ATTEMPTED=0
+    fi
+  fi
+  if [ "$linux_restore_blocked" -eq 1 ]; then
+    exit 1
+  fi
   if [ -n "$PACKAGE_SNAPSHOT" ]; then
     if [ "$exit_status" -eq 0 ] || node "$SCRIPT_DIR/lib/pui-updater.js" restore-packages "$PACKAGE_SNAPSHOT"; then
       rm -rf -- "$PACKAGE_SNAPSHOT"
@@ -451,7 +477,6 @@ finish_update_on_exit() {
       restore_status=1
     fi
   fi
-  if [ "$OS_NAME" != macOS ] && ! recover_piweb_service; then restore_status=1; fi
   restore_background_patch_on_exit "$exit_status" "$restore_status"
 }
 PACKAGE_SNAPSHOT=""
@@ -865,15 +890,18 @@ if [ "$DOCTOR_EXIT" -ne 0 ]; then
 fi
 pui_fail target-validation
 PUI_VERSION="$(node -p 'require(process.argv[1]).version' "$SCRIPT_DIR/package.json")"
+DEFERRED_SNAPSHOT_REMOVALS=()
 set +e
 node "$BACKGROUND_PATCH" spawn-guard "$BACKGROUND_SNAPSHOT" "$PUI_VERSION" >/dev/null
 BACKGROUND_GUARD_EXIT=$?
 set -e
-if [ "$BACKGROUND_GUARD_EXIT" -eq 75 ] || [ "$BACKGROUND_GUARD_EXIT" -eq 76 ]; then
-  # A direct staged apply has no outer validation; a checkpoint route already
-  # has one transaction-level guard retaining the original snapshot.
+if [ "$BACKGROUND_GUARD_EXIT" -eq 75 ]; then
+  # A direct staged apply has no outer validation; keep snapshots until app-mode commit succeeds.
+  DEFERRED_SNAPSHOT_REMOVALS+=("$BACKGROUND_SNAPSHOT")
+elif [ "$BACKGROUND_GUARD_EXIT" -eq 76 ]; then
+  # A checkpoint route already has one transaction-level guard retaining the original snapshot.
   BACKGROUND_PATCH_COMMITTED=1
-  rm -rf -- "$BACKGROUND_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$BACKGROUND_SNAPSHOT")
 elif [ "$BACKGROUND_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction background prompt rollback guard" >&2
   exit 1
@@ -890,11 +918,11 @@ set +e
 node "$WEB_ACCESS_PATCH" spawn-guard "$WEB_ACCESS_SNAPSHOT" "$PUI_VERSION" >/dev/null
 WEB_ACCESS_GUARD_EXIT=$?
 set -e
-if [ "$WEB_ACCESS_GUARD_EXIT" -eq 75 ] || [ "$WEB_ACCESS_GUARD_EXIT" -eq 76 ]; then
-  # A direct staged apply has no outer validation; a checkpoint route already
-  # has one transaction-level guard retaining the original snapshot.
+if [ "$WEB_ACCESS_GUARD_EXIT" -eq 75 ]; then
+  DEFERRED_SNAPSHOT_REMOVALS+=("$WEB_ACCESS_SNAPSHOT")
+elif [ "$WEB_ACCESS_GUARD_EXIT" -eq 76 ]; then
   WEB_ACCESS_PATCH_COMMITTED=1
-  rm -rf -- "$WEB_ACCESS_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$WEB_ACCESS_SNAPSHOT")
 elif [ "$WEB_ACCESS_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction web search rollback guard" >&2
   exit 1
@@ -911,11 +939,11 @@ set +e
 node "$SUBAGENTS_PATCH" spawn-guard "$SUBAGENTS_SNAPSHOT" "$PUI_VERSION" >/dev/null
 SUBAGENTS_GUARD_EXIT=$?
 set -e
-if [ "$SUBAGENTS_GUARD_EXIT" -eq 75 ] || [ "$SUBAGENTS_GUARD_EXIT" -eq 76 ]; then
-  # A direct staged apply has no outer validation; a checkpoint route already
-  # has one transaction-level guard retaining the original snapshot.
+if [ "$SUBAGENTS_GUARD_EXIT" -eq 75 ]; then
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SUBAGENTS_SNAPSHOT")
+elif [ "$SUBAGENTS_GUARD_EXIT" -eq 76 ]; then
   SUBAGENTS_PATCH_COMMITTED=1
-  rm -rf -- "$SUBAGENTS_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SUBAGENTS_SNAPSHOT")
 elif [ "$SUBAGENTS_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction subagents prompt rollback guard" >&2
   exit 1
@@ -932,9 +960,11 @@ set +e
 node "$SKILL_LOADER_EXTENSION" spawn-guard "$SKILL_LOADER_SNAPSHOT" "$PUI_VERSION" "$SCRIPT_DIR" >/dev/null
 SKILL_LOADER_GUARD_EXIT=$?
 set -e
-if [ "$SKILL_LOADER_GUARD_EXIT" -eq 75 ] || [ "$SKILL_LOADER_GUARD_EXIT" -eq 76 ]; then
+if [ "$SKILL_LOADER_GUARD_EXIT" -eq 75 ]; then
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SKILL_LOADER_SNAPSHOT")
+elif [ "$SKILL_LOADER_GUARD_EXIT" -eq 76 ]; then
   SKILL_LOADER_SNAPSHOT_COMMITTED=1
-  rm -rf -- "$SKILL_LOADER_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SKILL_LOADER_SNAPSHOT")
 elif [ "$SKILL_LOADER_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction skill-loader rollback guard" >&2
   exit 1
@@ -951,9 +981,11 @@ set +e
 node "$SESSION_COMMUNICATION_EXTENSION" spawn-guard "$SESSION_COMMUNICATION_SNAPSHOT" "$PUI_VERSION" "$SCRIPT_DIR" >/dev/null
 SESSION_COMMUNICATION_GUARD_EXIT=$?
 set -e
-if [ "$SESSION_COMMUNICATION_GUARD_EXIT" -eq 75 ] || [ "$SESSION_COMMUNICATION_GUARD_EXIT" -eq 76 ]; then
+if [ "$SESSION_COMMUNICATION_GUARD_EXIT" -eq 75 ]; then
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SESSION_COMMUNICATION_SNAPSHOT")
+elif [ "$SESSION_COMMUNICATION_GUARD_EXIT" -eq 76 ]; then
   SESSION_COMMUNICATION_SNAPSHOT_COMMITTED=1
-  rm -rf -- "$SESSION_COMMUNICATION_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SESSION_COMMUNICATION_SNAPSHOT")
 elif [ "$SESSION_COMMUNICATION_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction session communication rollback guard" >&2
   exit 1
@@ -970,9 +1002,11 @@ set +e
 node "$MODEL_CATALOG_EXTENSION" spawn-guard "$MODEL_CATALOG_SNAPSHOT" "$PUI_VERSION" "$SCRIPT_DIR" >/dev/null
 MODEL_CATALOG_GUARD_EXIT=$?
 set -e
-if [ "$MODEL_CATALOG_GUARD_EXIT" -eq 75 ] || [ "$MODEL_CATALOG_GUARD_EXIT" -eq 76 ]; then
+if [ "$MODEL_CATALOG_GUARD_EXIT" -eq 75 ]; then
+  DEFERRED_SNAPSHOT_REMOVALS+=("$MODEL_CATALOG_SNAPSHOT")
+elif [ "$MODEL_CATALOG_GUARD_EXIT" -eq 76 ]; then
   MODEL_CATALOG_SNAPSHOT_COMMITTED=1
-  rm -rf -- "$MODEL_CATALOG_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$MODEL_CATALOG_SNAPSHOT")
 elif [ "$MODEL_CATALOG_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction model catalog rollback guard" >&2
   exit 1
@@ -985,9 +1019,11 @@ set +e
 node "$MODEL_POLICY_EXTENSION" spawn-guard "$MODEL_POLICY_SNAPSHOT" "$PUI_VERSION" "$SCRIPT_DIR" >/dev/null
 MODEL_POLICY_GUARD_EXIT=$?
 set -e
-if [ "$MODEL_POLICY_GUARD_EXIT" -eq 75 ] || [ "$MODEL_POLICY_GUARD_EXIT" -eq 76 ]; then
+if [ "$MODEL_POLICY_GUARD_EXIT" -eq 75 ]; then
+  DEFERRED_SNAPSHOT_REMOVALS+=("$MODEL_POLICY_SNAPSHOT")
+elif [ "$MODEL_POLICY_GUARD_EXIT" -eq 76 ]; then
   MODEL_POLICY_SNAPSHOT_COMMITTED=1
-  rm -rf -- "$MODEL_POLICY_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$MODEL_POLICY_SNAPSHOT")
 elif [ "$MODEL_POLICY_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction model policy rollback guard" >&2
   exit 1
@@ -1001,9 +1037,11 @@ set +e
 node "$SESSION_TITLE_EXTENSION" spawn-guard "$SESSION_TITLE_SNAPSHOT" "$PUI_VERSION" "$SCRIPT_DIR" >/dev/null
 SESSION_TITLE_GUARD_EXIT=$?
 set -e
-if [ "$SESSION_TITLE_GUARD_EXIT" -eq 75 ] || [ "$SESSION_TITLE_GUARD_EXIT" -eq 76 ]; then
+if [ "$SESSION_TITLE_GUARD_EXIT" -eq 75 ]; then
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SESSION_TITLE_SNAPSHOT")
+elif [ "$SESSION_TITLE_GUARD_EXIT" -eq 76 ]; then
   SESSION_TITLE_SNAPSHOT_COMMITTED=1
-  rm -rf -- "$SESSION_TITLE_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SESSION_TITLE_SNAPSHOT")
 elif [ "$SESSION_TITLE_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction session-title rollback guard" >&2
   exit 1
@@ -1020,9 +1058,11 @@ set +e
 node "$REASONING_PATCH" spawn-guard "$REASONING_SNAPSHOT" "$PUI_VERSION" "$SCRIPT_DIR" "$REASONING_PIWEB_ROOT" "$REASONING_STANDALONE_ROOT" >/dev/null
 REASONING_GUARD_EXIT=$?
 set -e
-if [ "$REASONING_GUARD_EXIT" -eq 75 ] || [ "$REASONING_GUARD_EXIT" -eq 76 ]; then
+if [ "$REASONING_GUARD_EXIT" -eq 75 ]; then
+  DEFERRED_SNAPSHOT_REMOVALS+=("$REASONING_SNAPSHOT")
+elif [ "$REASONING_GUARD_EXIT" -eq 76 ]; then
   REASONING_PATCH_COMMITTED=1
-  rm -rf -- "$REASONING_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$REASONING_SNAPSHOT")
 elif [ "$REASONING_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction reasoning-summary rollback guard" >&2
   exit 1
@@ -1040,9 +1080,11 @@ set +e
 node "$SESSION_COMMUNICATION_PATCH" spawn-guard "$SESSION_COMMUNICATION_PATCH_SNAPSHOT" "$PUI_VERSION" "$REASONING_PIWEB_ROOT" >/dev/null
 SESSION_COMMUNICATION_PATCH_GUARD_EXIT=$?
 set -e
-if [ "$SESSION_COMMUNICATION_PATCH_GUARD_EXIT" -eq 75 ] || [ "$SESSION_COMMUNICATION_PATCH_GUARD_EXIT" -eq 76 ]; then
+if [ "$SESSION_COMMUNICATION_PATCH_GUARD_EXIT" -eq 75 ]; then
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SESSION_COMMUNICATION_PATCH_SNAPSHOT")
+elif [ "$SESSION_COMMUNICATION_PATCH_GUARD_EXIT" -eq 76 ]; then
   SESSION_COMMUNICATION_PATCH_COMMITTED=1
-  rm -rf -- "$SESSION_COMMUNICATION_PATCH_SNAPSHOT"
+  DEFERRED_SNAPSHOT_REMOVALS+=("$SESSION_COMMUNICATION_PATCH_SNAPSHOT")
 elif [ "$SESSION_COMMUNICATION_PATCH_GUARD_EXIT" -ne 0 ]; then
   echo "  could not start the outer-transaction Pi Web session communication rollback guard" >&2
   exit 1
@@ -1059,5 +1101,20 @@ if [ -n "$MAC_APP_ID" ]; then
   node "$MAC_APP" commit "$MAC_APP_ID"
   MAC_APP_ID=""
 fi
+if [ "${#DEFERRED_SNAPSHOT_REMOVALS[@]}" -gt 0 ]; then
+  for snapshot in "${DEFERRED_SNAPSHOT_REMOVALS[@]}"; do
+    if [ -n "$snapshot" ]; then rm -rf -- "$snapshot"; fi
+  done
+fi
+BACKGROUND_PATCH_COMMITTED=1
+WEB_ACCESS_PATCH_COMMITTED=1
+SUBAGENTS_PATCH_COMMITTED=1
+SKILL_LOADER_SNAPSHOT_COMMITTED=1
+SESSION_COMMUNICATION_SNAPSHOT_COMMITTED=1
+MODEL_CATALOG_SNAPSHOT_COMMITTED=1
+MODEL_POLICY_SNAPSHOT_COMMITTED=1
+SESSION_TITLE_SNAPSHOT_COMMITTED=1
+REASONING_PATCH_COMMITTED=1
+SESSION_COMMUNICATION_PATCH_COMMITTED=1
 echo
 echo "Update complete: all doctor checks passed."

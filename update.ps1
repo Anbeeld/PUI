@@ -398,7 +398,7 @@ function Assert-PuiBridgeVersion([string]$Version) {
 function Restore-PiWebAfterInterruptedUpdate {
   # Once per update: put Pi Web back when this run stopped it and never reached
   # a healthy restart.
-  if (-not $piWebStopped -or $piWebHealthy -or $piWebRecoveryAttempted) { return }
+  if (-not $piWebStopped -or $piWebHealthy -or $piWebRecoveryAttempted) { return $true }
   $script:piWebRecoveryAttempted = $true
   Write-Host "  restoring Pi Web after it was stopped for the update..." -ForegroundColor Yellow
   try {
@@ -421,7 +421,11 @@ function Restore-PiWebAfterInterruptedUpdate {
     }
     $script:piWebHealthy = $true
     Write-Host "  Pi Web is healthy again at $($Stack.piWeb.url)" -ForegroundColor Yellow
-  } catch { Write-Host "  Pi Web recovery validation failed: $_" -ForegroundColor Red }
+    return $true
+  } catch {
+    Write-Host "  Pi Web recovery validation failed: $_" -ForegroundColor Red
+    return $false
+  }
 }
 
 Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY -ErrorAction SilentlyContinue
@@ -837,15 +841,17 @@ if ($doctorExit -ne 0) {
 Assert-NoInjectedFailure "target-validation"
 $puiVersion = (Get-Content (Join-Path $ScriptDir "package.json") -Raw | ConvertFrom-Json).version
 if ($stagedLock) { Assert-PuiBridgeVersion $puiVersion }
+$deferredSnapshotRemovals = @()
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $backgroundPatch spawn-guard $backgroundSnapshot $puiVersion 2>&1 | Out-Null; $backgroundGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($backgroundGuardExit -eq 75 -or $backgroundGuardExit -eq 76) {
-  # A direct staged apply has no outer validation; a checkpoint route already
-  # has one transaction-level guard retaining the original snapshot.
+if ($backgroundGuardExit -eq 75) {
+  # A direct staged apply has no outer validation; keep snapshots until app-mode commit succeeds.
+  $deferredSnapshotRemovals += $backgroundSnapshot
+} elseif ($backgroundGuardExit -eq 76) {
+  # A checkpoint route already has one transaction-level guard retaining the original snapshot.
   $backgroundPatchCommitted = $true
-  Remove-Item $backgroundSnapshot -Recurse -Force
-  $backgroundSnapshot = $null
+  $deferredSnapshotRemovals += $backgroundSnapshot
 } elseif ($backgroundGuardExit -ne 0) {
   throw "Could not start the outer-transaction background prompt rollback guard"
 } else {
@@ -857,12 +863,11 @@ if ($backgroundGuardExit -eq 75 -or $backgroundGuardExit -eq 76) {
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $webAccessPatch spawn-guard $webAccessSnapshot $puiVersion 2>&1 | Out-Null; $webAccessGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($webAccessGuardExit -eq 75 -or $webAccessGuardExit -eq 76) {
-  # A direct staged apply has no outer validation; a checkpoint route already
-  # has one transaction-level guard retaining the original snapshot.
+if ($webAccessGuardExit -eq 75) {
+  $deferredSnapshotRemovals += $webAccessSnapshot
+} elseif ($webAccessGuardExit -eq 76) {
   $webAccessPatchCommitted = $true
-  Remove-Item $webAccessSnapshot -Recurse -Force
-  $webAccessSnapshot = $null
+  $deferredSnapshotRemovals += $webAccessSnapshot
 } elseif ($webAccessGuardExit -ne 0) {
   throw "Could not start the outer-transaction web search rollback guard"
 } else {
@@ -874,12 +879,11 @@ if ($webAccessGuardExit -eq 75 -or $webAccessGuardExit -eq 76) {
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $subagentsPatch spawn-guard $subagentsSnapshot $puiVersion 2>&1 | Out-Null; $subagentsGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($subagentsGuardExit -eq 75 -or $subagentsGuardExit -eq 76) {
-  # A direct staged apply has no outer validation; a checkpoint route already
-  # has one transaction-level guard retaining the original snapshot.
+if ($subagentsGuardExit -eq 75) {
+  $deferredSnapshotRemovals += $subagentsSnapshot
+} elseif ($subagentsGuardExit -eq 76) {
   $subagentsPatchCommitted = $true
-  Remove-Item $subagentsSnapshot -Recurse -Force
-  $subagentsSnapshot = $null
+  $deferredSnapshotRemovals += $subagentsSnapshot
 } elseif ($subagentsGuardExit -ne 0) {
   throw "Could not start the outer-transaction subagents prompt rollback guard"
 } else {
@@ -891,10 +895,11 @@ if ($subagentsGuardExit -eq 75 -or $subagentsGuardExit -eq 76) {
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $skillLoaderExtension spawn-guard $skillLoaderSnapshot $puiVersion $ScriptDir 2>&1 | Out-Null; $skillLoaderGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($skillLoaderGuardExit -eq 75 -or $skillLoaderGuardExit -eq 76) {
+if ($skillLoaderGuardExit -eq 75) {
+  $deferredSnapshotRemovals += $skillLoaderSnapshot
+} elseif ($skillLoaderGuardExit -eq 76) {
   $skillLoaderSnapshotCommitted = $true
-  Remove-Item $skillLoaderSnapshot -Recurse -Force
-  $skillLoaderSnapshot = $null
+  $deferredSnapshotRemovals += $skillLoaderSnapshot
 } elseif ($skillLoaderGuardExit -ne 0) {
   throw "Could not start the outer-transaction skill-loader rollback guard"
 } else {
@@ -906,10 +911,11 @@ if ($skillLoaderGuardExit -eq 75 -or $skillLoaderGuardExit -eq 76) {
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $sessionCommunicationExtension spawn-guard $sessionCommunicationSnapshot $puiVersion $ScriptDir 2>&1 | Out-Null; $sessionCommunicationGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($sessionCommunicationGuardExit -eq 75 -or $sessionCommunicationGuardExit -eq 76) {
+if ($sessionCommunicationGuardExit -eq 75) {
+  $deferredSnapshotRemovals += $sessionCommunicationSnapshot
+} elseif ($sessionCommunicationGuardExit -eq 76) {
   $sessionCommunicationSnapshotCommitted = $true
-  Remove-Item $sessionCommunicationSnapshot -Recurse -Force
-  $sessionCommunicationSnapshot = $null
+  $deferredSnapshotRemovals += $sessionCommunicationSnapshot
 } elseif ($sessionCommunicationGuardExit -ne 0) {
   throw "Could not start the outer-transaction session communication rollback guard"
 } else {
@@ -921,10 +927,11 @@ if ($sessionCommunicationGuardExit -eq 75 -or $sessionCommunicationGuardExit -eq
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $modelCatalogExtension spawn-guard $modelCatalogSnapshot $puiVersion $ScriptDir 2>&1 | Out-Null; $modelCatalogGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($modelCatalogGuardExit -eq 75 -or $modelCatalogGuardExit -eq 76) {
+if ($modelCatalogGuardExit -eq 75) {
+  $deferredSnapshotRemovals += $modelCatalogSnapshot
+} elseif ($modelCatalogGuardExit -eq 76) {
   $modelCatalogSnapshotCommitted = $true
-  Remove-Item $modelCatalogSnapshot -Recurse -Force
-  $modelCatalogSnapshot = $null
+  $deferredSnapshotRemovals += $modelCatalogSnapshot
 } elseif ($modelCatalogGuardExit -ne 0) {
   throw "Could not start the outer-transaction model catalog rollback guard"
 } else {
@@ -936,10 +943,11 @@ if ($modelCatalogGuardExit -eq 75 -or $modelCatalogGuardExit -eq 76) {
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $modelPolicyExtension spawn-guard $modelPolicySnapshot $puiVersion $ScriptDir 2>&1 | Out-Null; $modelPolicyGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($modelPolicyGuardExit -eq 75 -or $modelPolicyGuardExit -eq 76) {
+if ($modelPolicyGuardExit -eq 75) {
+  $deferredSnapshotRemovals += $modelPolicySnapshot
+} elseif ($modelPolicyGuardExit -eq 76) {
   $modelPolicySnapshotCommitted = $true
-  Remove-Item $modelPolicySnapshot -Recurse -Force
-  $modelPolicySnapshot = $null
+  $deferredSnapshotRemovals += $modelPolicySnapshot
 } elseif ($modelPolicyGuardExit -ne 0) {
   throw "Could not start the outer-transaction model policy rollback guard"
 } else {
@@ -951,10 +959,11 @@ if ($modelPolicyGuardExit -eq 75 -or $modelPolicyGuardExit -eq 76) {
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $sessionTitleExtension spawn-guard $sessionTitleSnapshot $puiVersion $ScriptDir 2>&1 | Out-Null; $sessionTitleGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($sessionTitleGuardExit -eq 75 -or $sessionTitleGuardExit -eq 76) {
+if ($sessionTitleGuardExit -eq 75) {
+  $deferredSnapshotRemovals += $sessionTitleSnapshot
+} elseif ($sessionTitleGuardExit -eq 76) {
   $sessionTitleSnapshotCommitted = $true
-  Remove-Item $sessionTitleSnapshot -Recurse -Force
-  $sessionTitleSnapshot = $null
+  $deferredSnapshotRemovals += $sessionTitleSnapshot
 } elseif ($sessionTitleGuardExit -ne 0) {
   throw "Could not start the outer-transaction session-title rollback guard"
 } else {
@@ -966,10 +975,11 @@ if ($sessionTitleGuardExit -eq 75 -or $sessionTitleGuardExit -eq 76) {
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $reasoningPatch spawn-guard $reasoningSnapshot $puiVersion $ScriptDir $reasoningPiWebRoot $reasoningStandaloneRoot 2>&1 | Out-Null; $reasoningGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($reasoningGuardExit -eq 75 -or $reasoningGuardExit -eq 76) {
+if ($reasoningGuardExit -eq 75) {
+  $deferredSnapshotRemovals += $reasoningSnapshot
+} elseif ($reasoningGuardExit -eq 76) {
   $reasoningPatchCommitted = $true
-  Remove-Item $reasoningSnapshot -Recurse -Force
-  $reasoningSnapshot = $null
+  $deferredSnapshotRemovals += $reasoningSnapshot
 } elseif ($reasoningGuardExit -ne 0) {
   throw "Could not start the outer-transaction reasoning-summary rollback guard"
 } else {
@@ -982,10 +992,11 @@ if ($reasoningGuardExit -eq 75 -or $reasoningGuardExit -eq 76) {
 $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 try { & node $sessionCommunicationPatchSnapshotScript spawn-guard $sessionCommunicationPatchSnapshot $puiVersion $reasoningPiWebRoot 2>&1 | Out-Null; $sessionCommunicationPatchGuardExit = $LASTEXITCODE }
 finally { $ErrorActionPreference = $prev }
-if ($sessionCommunicationPatchGuardExit -eq 75 -or $sessionCommunicationPatchGuardExit -eq 76) {
+if ($sessionCommunicationPatchGuardExit -eq 75) {
+  $deferredSnapshotRemovals += $sessionCommunicationPatchSnapshot
+} elseif ($sessionCommunicationPatchGuardExit -eq 76) {
   $sessionCommunicationPatchCommitted = $true
-  Remove-Item $sessionCommunicationPatchSnapshot -Recurse -Force -ErrorAction SilentlyContinue
-  $sessionCommunicationPatchSnapshot = $null
+  $deferredSnapshotRemovals += $sessionCommunicationPatchSnapshot
 } elseif ($sessionCommunicationPatchGuardExit -ne 0) {
   throw "Could not start the outer-transaction Pi Web session communication rollback guard"
 } else {
@@ -995,6 +1006,19 @@ if ($sessionCommunicationPatchGuardExit -eq 75 -or $sessionCommunicationPatchGua
   $sessionCommunicationPatchCommitted = $true
 }
 Complete-PuiAppMode -App $app
+foreach ($snapshot in $deferredSnapshotRemovals) {
+  if ($snapshot) { Remove-Item -LiteralPath $snapshot -Recurse -Force -ErrorAction SilentlyContinue }
+}
+$backgroundPatchCommitted = $true
+$webAccessPatchCommitted = $true
+$subagentsPatchCommitted = $true
+$skillLoaderSnapshotCommitted = $true
+$sessionCommunicationSnapshotCommitted = $true
+$modelCatalogSnapshotCommitted = $true
+$modelPolicySnapshotCommitted = $true
+$sessionTitleSnapshotCommitted = $true
+$reasoningPatchCommitted = $true
+$sessionCommunicationPatchCommitted = $true
 $piWebHealthy = $true
 $packageCommitted = $true
 Write-Host "    pi-web restarted hidden and is running and healthy at $($Stack.piWeb.url)"
@@ -1003,7 +1027,7 @@ Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
   try {
   $restoreBlocked = $false
   if ($prepared -and -not $packageCommitted) {
-    if ($stagedLock -and $app) {
+    if ($app) {
       try {
         Stop-PuiBackend $app
         if (-not (Wait-PiWebStopped)) { throw "Pi Web is still running" }
@@ -1023,7 +1047,9 @@ Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
       if ($snapshot) { Remove-Item -LiteralPath $snapshot -Recurse -Force -ErrorAction SilentlyContinue }
     }
     if ($deferredIdle) { exit 75 }
-    if ($stopPhase) { Restore-PiWebAfterInterruptedUpdate }
+    if ($stopPhase) {
+      if (-not (Restore-PiWebAfterInterruptedUpdate)) { exit 1 }
+    }
     if ($env:PUI_CAN_DEFER_IDLE -eq "1") {
       Write-Host "PUI update aborted before mutation"
       exit 76
@@ -1127,7 +1153,7 @@ Write-Host "`nUpdate complete: all doctor checks passed." -ForegroundColor Green
     else { Write-Host "  FAILED to restore pi-web-access compatibility artifacts; recovery snapshot retained at $webAccessSnapshot" -ForegroundColor Red }
     if ($webAccessSnapshotResolved) { Remove-Item $webAccessSnapshot -Recurse -Force -ErrorAction SilentlyContinue }
   }
-  Restore-PiWebAfterInterruptedUpdate
+  $null = Restore-PiWebAfterInterruptedUpdate
   }
   } finally {
     if ($stagedLock) { Exit-PuiLifecycle $stagedLock }

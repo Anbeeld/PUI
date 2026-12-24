@@ -376,7 +376,7 @@
     }
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
-      ensureCard().textContent = error.error || "Update could not be started";
+      ensureCard().replaceChildren(message(error.error || "Update could not be started", "", true), closeButton());
       return;
     }
     await poll(target);

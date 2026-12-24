@@ -248,3 +248,102 @@ test("Mac rollback notices preserve the parent status and reject other transacti
     }
   }
 });
+
+test("Linux rollback stops a restarted Pi Web before restoring packages/snapshots and recovers after", () => {
+  const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles, "Git", "bin", "bash.exe") : "bash";
+  const input = [
+    "set -euo pipefail",
+    "OS_NAME=Linux SCRIPT_DIR=. MAC_APP='' MAC_APP_ID='' MAC_LOCK='' MAC_STARTED=0",
+    "SERVICE_NAME=pui-piweb AUTOSTART_CONFIGURED=1 PIWEB_STOPPED=1 PIWEB_HEALTHY=1 PIWEB_RECOVERY_ATTEMPTED=0",
+    "PACKAGES_MUTATED=1 PACKAGE_SNAPSHOT=fixture DEFERRED_IDLE=0 STOP_PHASE=1 PUI_CAN_DEFER_IDLE=0",
+    "BACKGROUND_PATCH_COMMITTED=0 BACKGROUND_PATCH=background BACKGROUND_SNAPSHOT=fixture",
+    "WEB_ACCESS_PATCH_COMMITTED=1 SUBAGENTS_PATCH_COMMITTED=1 SESSION_COMMUNICATION_PATCH_COMMITTED=1",
+    "REASONING_PATCH_COMMITTED=1 SKILL_LOADER_SNAPSHOT_COMMITTED=1 SESSION_COMMUNICATION_SNAPSHOT_COMMITTED=1",
+    "MODEL_CATALOG_SNAPSHOT_COMMITTED=1 MODEL_POLICY_SNAPSHOT_COMMITTED=1 SESSION_TITLE_SNAPSHOT_COMMITTED=1",
+    "WEB_ACCESS_SNAPSHOT='' SUBAGENTS_SNAPSHOT='' SESSION_COMMUNICATION_PATCH_SNAPSHOT='' REASONING_SNAPSHOT=''",
+    "SKILL_LOADER_SNAPSHOT='' SESSION_COMMUNICATION_SNAPSHOT='' MODEL_CATALOG_SNAPSHOT='' MODEL_POLICY_SNAPSHOT='' SESSION_TITLE_SNAPSHOT=''",
+    "running=1",
+    "rm() { :; }; sleep() { :; }; release_mac_lock() { :; }",
+    "exec 3>&1",
+    'piweb_running() { [ "$running" -eq 1 ]; }',
+    'systemctl() { echo "systemctl:$*" >&3; if [ "$2" = stop ]; then running=0; fi; return 0; }',
+    'stop_piweb_processes() { echo "stop-proc" >&3; running=0; }',
+    'node() { case "$2" in restore-packages|restore-snapshot) echo "$2" >&3 ;; *) exit 91 ;; esac; }',
+    'recover_piweb_service() { [ "$PIWEB_HEALTHY" -eq 0 ] || { echo "still-healthy" >&3; return 1; }; echo "recover" >&3; return 0; }',
+    idleGate("update.sh", "restore_background_patch_on_exit() {", "# Any abort between"),
+    idleGate("update.sh", "finish_update_on_exit() {", 'PACKAGE_SNAPSHOT=""'),
+    "trap finish_update_on_exit EXIT",
+    "exit 17",
+  ].join("\n");
+  const result = spawnSync(bash, ["-s"], { input, encoding: "utf8", timeout: 10000 });
+  assert.equal(result.status, 17, result.stderr);
+  assert.equal(result.stdout.trim(), "systemctl:--user stop pui-piweb\nrestore-packages\nrestore-snapshot\nrecover");
+});
+
+test("Windows update.ps1 stops Pi Web on borrowed-lock post-restart failure and exits 1 when pre-mutation recovery fails", { skip: process.platform !== "win32" }, () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "update.ps1"), "utf8");
+  const restoreStart = source.indexOf("function Restore-PiWebAfterInterruptedUpdate");
+  const restoreEnd = source.indexOf("Remove-Item Env:PUI_REQUIRE_INSTALLED_IDENTITY", restoreStart);
+  const restoreFn = source.slice(restoreStart, restoreEnd);
+  const finallyStart = source.indexOf("} finally {", source.indexOf("Complete-PuiAppMode -App $app"));
+  const finallyEnd = source.indexOf("# Legacy recovery has no app commit", finallyStart);
+  const finallyBlock = source.slice(finallyStart, finallyEnd);
+  assert.ok(restoreFn && finallyBlock);
+
+  // 1. Borrowed-lock ($stagedLock = $null) post-restart failure must still stop Pi Web before undo/restore.
+  const borrowedCmd = [
+    '$ErrorActionPreference = "Stop"',
+    '$ScriptDir = $PWD.Path; $stagedRun = $true; $stagedLock = $null; $packagesMutated = $true',
+    '$packageCommitted = $false; $prepared = @{ Mode = "Desktop" }; $app = @{ Mode = "Desktop" }',
+    '$packageSnapshot = "pkg"; $piWebStopped = $true; $piWebHealthy = $true; $piWebRecoveryAttempted = $false',
+    '$deferredIdle = $false; $stopPhase = $false',
+    '$sessionCommunicationPatchSnapshot = $null; $sessionCommunicationSnapshot = $null; $modelCatalogSnapshot = $null',
+    '$modelPolicySnapshot = $null; $sessionTitleSnapshot = $null; $skillLoaderSnapshot = $null',
+    '$reasoningSnapshot = $null; $subagentsSnapshot = $null; $backgroundSnapshot = $null; $webAccessSnapshot = $null',
+    'function Stop-PuiBackend($a) { Write-Host "stop-backend" }',
+    'function Wait-PiWebStopped { Write-Host "wait-stopped"; return $true }',
+    'function Undo-PuiAppMode($App) { Write-Host "undo-app" }',
+    'function node { Write-Host "node:$($args[1])"; $global:LASTEXITCODE = 0 }',
+    'function Remove-Item { }',
+    'function Wait-IfInteractive { }',
+    restoreFn,
+    'try { throw "doctor failed" ' + finallyBlock,
+  ].join("\n");
+  const borrowedRes = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", borrowedCmd], {
+    cwd: path.resolve(__dirname, ".."), encoding: "utf8", timeout: 10000, windowsHide: true,
+  });
+  assert.match(borrowedRes.stdout, /stop-backend\s+wait-stopped\s+undo-app\s+node:restore-packages/, borrowedRes.stdout + borrowedRes.stderr);
+
+  // 2. Pre-mutation $stopPhase failure when Pi Web recovery fails must exit 1 (not 76).
+  const preMutationCmd = [
+    '$ErrorActionPreference = "Stop"',
+    '$env:PUI_CAN_DEFER_IDLE = "1"',
+    '$ScriptDir = $PWD.Path; $stagedRun = $true; $stagedLock = $null; $packagesMutated = $false',
+    '$packageCommitted = $false; $prepared = $null; $app = $null; $previousApp = @{ Mode = "Web" }',
+    '$Stack = @{ piWeb = @{ url = "http://127.0.0.1:3141" } }',
+    '$piWebStopped = $true; $piWebHealthy = $false; $piWebRecoveryAttempted = $false',
+    '$deferredIdle = $false; $stopPhase = $true',
+    '$packageSnapshot = $null; $webAccessSnapshot = $null; $backgroundSnapshot = $null; $subagentsSnapshot = $null',
+    '$reasoningSnapshot = $null; $skillLoaderSnapshot = $null; $sessionTitleSnapshot = $null; $sessionCommunicationSnapshot = $null',
+    '$modelCatalogSnapshot = $null; $modelPolicySnapshot = $null; $sessionCommunicationPatchSnapshot = $null',
+    'function Start-PiWebHidden { throw "launch failed" }',
+    'function Wait-IfInteractive { }',
+    restoreFn,
+    'try { exit 1 ' + finallyBlock,
+  ].join("\n");
+  const preMutationRes = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", preMutationCmd], {
+    cwd: path.resolve(__dirname, ".."), encoding: "utf8", timeout: 10000, windowsHide: true,
+  });
+  assert.equal(preMutationRes.status, 1, preMutationRes.stdout + preMutationRes.stderr);
+  assert.doesNotMatch(preMutationRes.stdout, /PUI update aborted before mutation/);
+});
+
+test("direct staged-apply defers snapshot deletion until after app-mode commit in update.ps1 and update.sh", () => {
+  const ps = fs.readFileSync(path.join(__dirname, "..", "update.ps1"), "utf8");
+  const psGuardSection = ps.slice(ps.indexOf("spawn-guard"), ps.indexOf("Complete-PuiAppMode -App $app"));
+  assert.doesNotMatch(psGuardSection, /Remove-Item\s+\$\w+Snapshot/, "update.ps1 must not delete snapshots before Complete-PuiAppMode");
+
+  const sh = fs.readFileSync(path.join(__dirname, "..", "update.sh"), "utf8");
+  const shGuardSection = sh.slice(sh.indexOf("spawn-guard"), sh.indexOf('node "$MAC_APP" commit "$MAC_APP_ID"'));
+  assert.doesNotMatch(shGuardSection, /rm -rf -- "\$\w+SNAPSHOT"/, "update.sh must not delete snapshots before Mac app commit");
+});

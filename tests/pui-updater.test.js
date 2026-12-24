@@ -1998,3 +1998,169 @@ test("rollback refuses healthy old identity with wrong installed package version
   stack.retiredPiPackages = stack.retiredPiPackages.filter(spec => spec !== "npm:pi-fff");
   await assert.rejects(recover("1.3.6"), /pi-fff/);
 });
+
+test("runScript does not hang when a staged script spawns a detached child", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pui-script-detached-"));
+  const pidFile = path.join(root, "detached.pid");
+  const logFile = path.join(root, "update.log");
+  t.after(() => {
+    try {
+      if (fs.existsSync(pidFile)) {
+        const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 0) process.kill(pid);
+      }
+    } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const spawner = path.join(root, "spawn-detached.js");
+  fs.writeFileSync(spawner, [
+    'const fs = require("node:fs");',
+    'const { spawn } = require("node:child_process");',
+    'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { detached: true, stdio: "ignore", windowsHide: true });',
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+    "child.unref();",
+  ].join("\n"));
+  fs.writeFileSync(path.join(root, "update.ps1"), `& ${JSON.stringify(process.execPath)} ${JSON.stringify(spawner)}\nWrite-Output 'staged script completed'\nexit 0\n`);
+  fs.writeFileSync(path.join(root, "update.sh"), `#!/usr/bin/env bash\n${JSON.stringify(process.execPath)} ${JSON.stringify(spawner)}\necho 'staged script completed'\nexit 0\n`);
+  fs.chmodSync(path.join(root, "update.sh"), 0o755);
+  const started = Date.now();
+  runScript(root, [], { logFile, label: "detached-child" });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 6000, `runScript waited ${elapsed}ms for detached child`);
+  assert.match(fs.readFileSync(logFile, "utf8"), /detached-child[\s\S]*staged script completed/);
+});
+
+test("applyTarget and reapplyLocal publish preparing status before staging begins", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-preparing-status-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const extensionRoot = path.join(home, ".pi", "agent", "extensions", "pui-update");
+  fs.mkdirSync(extensionRoot, { recursive: true });
+  const hashes = {};
+  for (const name of ["index.ts", "updater.js", "pui-release.js", "pui-config.js"]) {
+    const file = path.join(extensionRoot, name);
+    fs.writeFileSync(file, name === "updater.js" ? "module.exports = {};" : `// ${name}`);
+    hashes[name] = require("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  }
+  const manifest = certifiedManifest(extensionRoot, hashes);
+  fs.writeFileSync(path.join(extensionRoot, "manifest.json"), JSON.stringify(manifest));
+  const child = runUpdaterChild(home, `
+    const fs = require("node:fs");
+    let duringApply = null;
+    let duringReapply = null;
+    globalThis.fetch = async () => {
+      const current = fs.existsSync(updater.STATUS_FILE) ? JSON.parse(fs.readFileSync(updater.STATUS_FILE, "utf8")) : null;
+      if (!duringApply) duringApply = current;
+      else duringReapply = current;
+      throw new Error("offline staging error");
+    };
+    (async () => {
+      await updater.applyTarget("9.9.9").catch(() => {});
+      const afterApply = fs.existsSync(updater.STATUS_FILE) ? JSON.parse(fs.readFileSync(updater.STATUS_FILE, "utf8")) : null;
+      if (fs.existsSync(updater.STATUS_FILE)) fs.unlinkSync(updater.STATUS_FILE);
+      await updater.reapplyLocal(${JSON.stringify(repoRoot)}, ${JSON.stringify(manifest)}).catch(() => {});
+      const afterReapply = fs.existsSync(updater.STATUS_FILE) ? JSON.parse(fs.readFileSync(updater.STATUS_FILE, "utf8")) : null;
+      process.stdout.write(JSON.stringify({ duringApply, afterApply, duringReapply, afterReapply }));
+    })();
+  `);
+  assert.equal(child.duringApply?.phase, "preparing");
+  assert.equal(child.duringApply?.target, "9.9.9");
+  assert.equal(child.duringApply?.result, null);
+  assert.equal(child.afterApply?.phase, "failed");
+  assert.equal(child.afterApply?.result, "aborted");
+  assert.equal(child.duringReapply?.phase, "preparing");
+  assert.equal(child.duringReapply?.target, "1.0.0");
+  assert.equal(child.duringReapply?.result, null);
+  assert.equal(child.afterReapply?.phase, "failed");
+  assert.equal(child.afterReapply?.result, "aborted");
+});
+
+test("CLI apply and manual exit code returns 1 on rolled-back and recovery-required", (t) => {
+  const { updateExitCode } = require(updaterModulePath);
+  assert.equal(typeof updateExitCode, "function");
+  assert.equal(updateExitCode({ result: "success" }), 0);
+  assert.equal(updateExitCode({ result: "bootstrap" }), 0);
+  const errors = [];
+  const origError = console.error;
+  console.error = (...args) => errors.push(args.join(" "));
+  t.after(() => { console.error = origError; });
+  assert.equal(updateExitCode({ result: "rolled-back", error: "validation failed" }), 1);
+  assert.equal(updateExitCode({ result: "recovery-required", error: "rollback failed" }), 1);
+  assert.equal(updateExitCode(null), 1);
+  assert.match(errors[0], /rolled-back.*validation failed/);
+  assert.match(errors[1], /recovery-required.*rollback failed/);
+});
+
+test("writeStatus writes atomically via rename and cleans up temp files", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-atomic-status-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const child = runUpdaterChild(home, `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const renames = [];
+    const origRename = fs.renameSync;
+    fs.renameSync = (src, dest) => {
+      renames.push([path.dirname(src) === path.dirname(dest), path.basename(dest)]);
+      return origRename(src, dest);
+    };
+    updater.writeStatus({ phase: "installing", result: null });
+    const tmpLeftovers = fs.readdirSync(path.dirname(updater.STATUS_FILE)).filter((name) => name.endsWith(".tmp"));
+    const stateLeftovers = fs.readdirSync(updater.UPDATE_STATE_DIR).filter((name) => name.endsWith(".tmp"));
+    fs.renameSync = () => { throw new Error("injected rename failure"); };
+    let failed = false;
+    try { updater.writeStatus({ phase: "verifying", result: null }); } catch { failed = true; }
+    const afterFailLeftovers = fs.readdirSync(path.dirname(updater.STATUS_FILE)).filter((name) => name.endsWith(".tmp"));
+    process.stdout.write(JSON.stringify({ renames, tmpLeftovers, stateLeftovers, failed, afterFailLeftovers }));
+  `);
+  assert.deepEqual(child.renames, [
+    [true, "pui-update-status.json"],
+    [true, "last-status.json"],
+  ]);
+  assert.deepEqual(child.tmpLeftovers, []);
+  assert.deepEqual(child.stateLeftovers, []);
+  assert.equal(child.failed, true);
+  assert.deepEqual(child.afterFailLeftovers, []);
+});
+
+test("spawnDetached attaches an error listener and throws when spawn fails without a PID", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-spawn-detached-fail-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const child = runUpdaterChild(home, `
+    const cp = require("node:child_process");
+    const path = require("node:path");
+    const origSpawn = cp.spawn;
+    cp.spawn = () => origSpawn(path.join(os.tmpdir(), "missing-pui-worker.exe"));
+    const file = ${JSON.stringify(updaterModulePath)};
+    delete require.cache[file];
+    const worker = require(file);
+    let message = "";
+    try { worker.spawnDetached("1.5.0"); }
+    catch (error) { message = error.message; }
+    process.once("beforeExit", () => {
+      process.stdout.write(JSON.stringify({ message }));
+    });
+  `);
+  assert.match(child.message, /Could not launch PUI update worker/);
+});
+
+test("detached restart and quit workers write failed status when lock acquisition fails", { skip: !["win32", "darwin"].includes(process.platform) }, (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pui-lock-fail-worker-"));
+  const temporary = path.join(home, "tmp");
+  fs.mkdirSync(temporary, { recursive: true });
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const lockFile = path.join(temporary, "pui-update.lock");
+  const statusFile = path.join(temporary, "pui-update-status.json");
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, id: "active-other", purpose: "apply" }));
+  for (const cmd of ["restart", "quit"]) {
+    fs.writeFileSync(statusFile, JSON.stringify({ id: "bridge-req", phase: cmd === "restart" ? "restarting" : "quitting", result: null, at: Date.now() }));
+    const res = spawnSync(process.execPath, [updaterModulePath, cmd], {
+      encoding: "utf8",
+      windowsHide: true,
+      env: { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: temporary, TEMP: temporary, TMP: temporary },
+    });
+    assert.equal(res.status, 1, `${cmd} should exit 1 when lock is held`);
+    const status = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+    assert.equal(status.phase, "failed");
+    assert.equal(status.result, "failed");
+    assert.match(status.error || "", /already in progress/);
+  }
+});
