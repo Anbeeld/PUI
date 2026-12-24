@@ -31,6 +31,113 @@ function buildDesktop(env) {
     "LICENSE.txt", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll",
     "PUI.exe", "WebView2Loader.dll",
   ]);
+  const versionCheck = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+    '(Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "app\\PUI.exe")).VersionInfo | Select-Object FileDescription, ProductName | ConvertTo-Json -Compress',
+  ], { env, encoding: "utf8" });
+  assert.equal(versionCheck.status, 0, versionCheck.stderr);
+  assert.deepEqual(JSON.parse(versionCheck.stdout), { FileDescription: "PUI", ProductName: "PUI" });
+
+  // Verify the compiled executable embeds all 8 PNG icon frames with Windows-only optical padding.
+  const iconCheck = spawnSync("powershell.exe", ["-NoProfile", "-Command", String.raw`
+    $ErrorActionPreference = "Stop"
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -Name IconRes -Namespace Probe -MemberDefinition '
+      public delegate bool EnumResNameProc(IntPtr hModule, IntPtr lpszType, IntPtr lpszName, IntPtr lParam);
+      [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true, CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+      public static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
+      [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+      public static extern bool FreeLibrary(IntPtr hModule);
+      [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+      public static extern bool EnumResourceNames(IntPtr hModule, IntPtr lpszType, EnumResNameProc lpEnumFunc, IntPtr lParam);
+      [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+      public static extern IntPtr FindResource(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+      [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+      public static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+      [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+      public static extern IntPtr LockResource(IntPtr hResData);
+      [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+      public static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+      public static byte[] ReadRes(IntPtr mod, IntPtr name, int type) {
+        IntPtr info = FindResource(mod, name, (IntPtr)type);
+        if (info == IntPtr.Zero) return null;
+        uint size = SizeofResource(mod, info);
+        IntPtr data = LoadResource(mod, info);
+        IntPtr ptr = LockResource(data);
+        byte[] buf = new byte[size];
+        System.Runtime.InteropServices.Marshal.Copy(ptr, buf, 0, (int)size);
+        return buf;
+      }
+      public static System.Collections.Generic.List<IntPtr> ListGroupIcons(IntPtr mod) {
+        var list = new System.Collections.Generic.List<IntPtr>();
+        EnumResourceNames(mod, (IntPtr)14, (h, t, n, l) => { list.Add(n); return true; }, IntPtr.Zero);
+        return list;
+      }
+    '
+    $exePath = Join-Path $env:LOCALAPPDATA "app\PUI.exe"
+    $mod = [Probe.IconRes]::LoadLibraryEx($exePath, [IntPtr]::Zero, 0x00000002)
+    if ($mod -eq [IntPtr]::Zero) { throw "LoadLibraryEx failed" }
+    try {
+      $groups = [Probe.IconRes]::ListGroupIcons($mod)
+      if ($groups.Count -lt 1) { throw "No RT_GROUP_ICON resource found" }
+      $dir = [Probe.IconRes]::ReadRes($mod, $groups[0], 14)
+      $count = [BitConverter]::ToUInt16($dir, 4)
+      $frames = @()
+      for ($i = 0; $i -lt $count; $i++) {
+        $off = 6 + 14 * $i
+        $w = if ($dir[$off] -eq 0) { 256 } else { [int]$dir[$off] }
+        $h = if ($dir[$off + 1] -eq 0) { 256 } else { [int]$dir[$off + 1] }
+        $id = [BitConverter]::ToUInt16($dir, $off + 12)
+        $bytes = [Probe.IconRes]::ReadRes($mod, [IntPtr]$id, 3)
+        if ($bytes.Length -lt 8 -or $bytes[0] -ne 0x89 -or $bytes[1] -ne 0x50) { throw "Frame $($w)x$($h) is not PNG" }
+        $ms = [IO.MemoryStream]::new($bytes)
+        $bmp = [System.Drawing.Bitmap]::new($ms)
+        try {
+          $minX = $bmp.Width; $minY = $bmp.Height; $maxX = -1; $maxY = -1
+          $colors = [Collections.Generic.HashSet[string]]::new()
+          for ($y = 0; $y -lt $bmp.Height; $y++) {
+            for ($x = 0; $x -lt $bmp.Width; $x++) {
+              $px = $bmp.GetPixel($x, $y)
+              if ($px.A -eq 0) { [void]$colors.Add("#000000@0") }
+              else {
+                [void]$colors.Add(("#{0:X2}{1:X2}{2:X2}@{3}" -f $px.R, $px.G, $px.B, $px.A))
+                if ($x -lt $minX) { $minX = $x }; if ($x -gt $maxX) { $maxX = $x }
+                if ($y -lt $minY) { $minY = $y }; if ($y -gt $maxY) { $maxY = $y }
+              }
+            }
+          }
+          $c00 = $bmp.GetPixel(0, 0)
+          $frames += [pscustomobject]@{
+            size = $w; height = $h; minX = $minX; minY = $minY; maxX = $maxX; maxY = $maxY
+            corner = ("#{0:X2}{1:X2}{2:X2}@{3}" -f $c00.R, $c00.G, $c00.B, $c00.A)
+            colors = @($colors | Sort-Object)
+          }
+        } finally {
+          $bmp.Dispose()
+          $ms.Dispose()
+        }
+      }
+      $frames | Sort-Object size | ConvertTo-Json -Compress -Depth 3
+    } finally {
+      [void][Probe.IconRes]::FreeLibrary($mod)
+    }
+  `], { env, encoding: "utf8" });
+  assert.equal(iconCheck.status, 0, iconCheck.stderr);
+  const iconFrames = JSON.parse(iconCheck.stdout);
+  const expectedPads = [
+    [16, 0], [24, 2], [32, 2], [36, 2], [48, 2], [64, 4], [128, 6], [256, 12],
+  ];
+  assert.equal(iconFrames.length, expectedPads.length);
+  for (const [index, [size, pad]] of expectedPads.entries()) {
+    const f = iconFrames[index];
+    assert.equal(f.size, size);
+    assert.equal(f.height, size);
+    assert.equal(f.minX, pad, `frame ${size} left padding`);
+    assert.equal(f.minY, pad, `frame ${size} top padding`);
+    assert.equal(f.maxX, size - 1 - pad, `frame ${size} right padding`);
+    assert.equal(f.maxY, size - 1 - pad, `frame ${size} bottom padding`);
+    assert.equal(f.corner, pad === 0 ? "#E48A7A@255" : "#000000@0", `frame ${size} top-left pixel`);
+    assert.deepEqual(f.colors, ["#000000@0", "#44A579@255", "#E48A7A@255", "#EAB65D@255"], `frame ${size} palette`);
+  }
 }
 
 test("Desktop DPI awareness in the compiled Windows host without opening a window", async (t) => {
@@ -167,6 +274,119 @@ test("real local WebView2 build, isolated profile, serialized launch and lifecyc
   assert.equal(count("renders"), 0);
   windows.push(invoke());
   await waitFor(() => count("renders") === 1);
+  const windowIconProbe = spawnSync("powershell.exe", ["-NoProfile", "-Command", String.raw`
+    $ErrorActionPreference = "Stop"
+    Add-Type -Name WinIcon -Namespace Probe -MemberDefinition '
+      public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+      [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+      public struct ICONINFO {
+        public bool fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+      }
+      [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+      public struct BITMAP {
+        public int bmType;
+        public int bmWidth;
+        public int bmHeight;
+        public int bmWidthBytes;
+        public short bmPlanes;
+        public short bmBitsPixel;
+        public IntPtr bmBits;
+      }
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern bool IsWindowVisible(IntPtr hWnd);
+      [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+      public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern uint GetDpiForWindow(IntPtr hWnd);
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern int GetSystemMetrics(int nIndex);
+      [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+      public static extern int GetObject(IntPtr hgdiobj, int cbBuffer, out BITMAP lpvObject);
+      [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+      public static extern bool DeleteObject(IntPtr hObject);
+      public static IntPtr FindMainWindow(uint targetPid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hWnd, lParam) => {
+          uint pid;
+          GetWindowThreadProcessId(hWnd, out pid);
+          if (pid == targetPid) {
+            if (IsWindowVisible(hWnd)) {
+              found = hWnd;
+              return false;
+            }
+            var sb = new System.Text.StringBuilder(64);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            if (sb.ToString() == "PUI" && found == IntPtr.Zero) found = hWnd;
+          }
+          return true;
+        }, IntPtr.Zero);
+        return found;
+      }
+      public static int[] IconSize(IntPtr hIcon) {
+        if (hIcon == IntPtr.Zero) return new int[] { 0, 0 };
+        ICONINFO info;
+        if (!GetIconInfo(hIcon, out info)) throw new System.ComponentModel.Win32Exception();
+        try {
+          BITMAP bmp;
+          IntPtr target = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
+          if (GetObject(target, System.Runtime.InteropServices.Marshal.SizeOf(typeof(BITMAP)), out bmp) == 0)
+            throw new System.ComponentModel.Win32Exception();
+          int height = info.hbmColor != IntPtr.Zero ? bmp.bmHeight : bmp.bmHeight / 2;
+          return new int[] { bmp.bmWidth, height };
+        } finally {
+          if (info.hbmColor != IntPtr.Zero) DeleteObject(info.hbmColor);
+          if (info.hbmMask != IntPtr.Zero) DeleteObject(info.hbmMask);
+        }
+      }
+      public static int SmallMetric(uint dpi) {
+        try { return GetSystemMetricsForDpi(49, dpi); }
+        catch (EntryPointNotFoundException) { return GetSystemMetrics(49); }
+      }
+    '
+    $hwnd = [Probe.WinIcon]::FindMainWindow([uint32]$env:TARGET_PID)
+    if ($hwnd -eq [IntPtr]::Zero) { throw "Top-level window not found for PID $env:TARGET_PID" }
+    $dpi = [Probe.WinIcon]::GetDpiForWindow($hwnd)
+    $big = [Probe.WinIcon]::SendMessage($hwnd, 0x007F, [IntPtr]1, [IntPtr]0)
+    $small = [Probe.WinIcon]::SendMessage($hwnd, 0x007F, [IntPtr]0, [IntPtr]0)
+    $bigSize = [Probe.WinIcon]::IconSize($big)
+    $smallSize = [Probe.WinIcon]::IconSize($small)
+    $expectedSmall = [Probe.WinIcon]::SmallMetric($dpi)
+    [pscustomobject]@{
+      dpi = $dpi
+      bigHandle = $big.ToInt64().ToString()
+      bigWidth = $bigSize[0]
+      bigHeight = $bigSize[1]
+      smallHandle = $small.ToInt64().ToString()
+      smallWidth = $smallSize[0]
+      smallHeight = $smallSize[1]
+      expectedSmall = $expectedSmall
+    } | ConvertTo-Json -Compress
+  `], { env: { ...env, TARGET_PID: String(windows[0].proc.pid) }, encoding: "utf8" });
+  assert.equal(windowIconProbe.status, 0, windowIconProbe.stderr);
+  const winIcon = JSON.parse(windowIconProbe.stdout);
+  t.diagnostic(`live WM_GETICON: ${windowIconProbe.stdout.trim()}`);
+  const expectedBig = Math.max(16, Math.round(24 * winIcon.dpi / 96));
+  const expectedSmall = Math.max(16, winIcon.expectedSmall);
+  assert.notEqual(winIcon.bigHandle, "0", "WM_GETICON(ICON_BIG) must be non-zero");
+  assert.equal(winIcon.bigWidth, expectedBig, "big icon width must match DPI-scaled 24px slot");
+  assert.equal(winIcon.bigHeight, expectedBig, "big icon height must match DPI-scaled 24px slot");
+  assert.notEqual(winIcon.smallHandle, "0", "WM_GETICON(ICON_SMALL) must be non-zero");
+  assert.equal(winIcon.smallWidth, expectedSmall, "small icon width must match SM_CXSMICON for DPI");
+  assert.equal(winIcon.smallHeight, expectedSmall, "small icon height must match SM_CXSMICON for DPI");
   assert.equal(await run(), 0);
   assert.equal(count("renders"), 1);
   assert.equal(await run("--close-window"), 0);

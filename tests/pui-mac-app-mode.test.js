@@ -22,10 +22,12 @@ function fixture(t) {
       if (process.env.BUILD === "skip") throw Error("unexpected probe");
       return process.env.BUILD === "missing" ? ["Swift unavailable"] : [];
     };
-    exports.build = ({destination}) => {
+    exports.build = ({destination, revision}) => {
       if (process.env.BUILD === "interrupt") process.kill(process.pid, "SIGKILL");
       if (process.env.BUILD === "error") throw Error("compile failed");
-      for (const file of ["Info.plist", "MacOS/PUI", "Resources/PUI.icns", "_CodeSignature/CodeResources"]) {
+      const files = ["Info.plist", "MacOS/PUI", "Resources/PUI.icns", "_CodeSignature/CodeResources"];
+      if (revision >= 9 && revision !== 12) files.push("Resources/Assets.car");
+      for (const file of files) {
         const target = path.join(destination, "Contents", file);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, "#!/bin/sh\\nexit 0\\n", { mode: 0o755 });
@@ -56,6 +58,85 @@ function fixture(t) {
 }
 
 const unix = { skip: process.platform === "win32" };
+
+test("Mac desktop reuse is independent of the Windows revision", unix, t => {
+  const { home, run, state, prepare, env } = fixture(t);
+  run("commit", prepare("install", "Desktop"));
+  const stackFile = path.join(home, "stack.json");
+  const stack = JSON.parse(fs.readFileSync(stackFile));
+  assert.equal(JSON.parse(fs.readFileSync(state)).revision, stack.desktop.macRevision);
+  stack.desktop.revision++;
+  fs.writeFileSync(stackFile, JSON.stringify(stack));
+  env.BUILD = "skip";
+  run("commit", prepare());
+  assert.equal(run("verify"), "Desktop");
+});
+
+test("old update parent gets four files until the next modern update or app reinstall", unix, async t => {
+  const { home, app, run, state, prepare, env } = fixture(t);
+  const owner = { pid: process.pid, id: "old-parent" };
+  const lock = path.join(home, "pui-update.lock");
+  const status = path.join(home, "pui-update-status.json");
+  const catalog = path.join(app, "Contents/Resources/Assets.car");
+  fs.writeFileSync(lock, JSON.stringify(owner));
+  fs.writeFileSync(status, JSON.stringify({ id: owner.id, phase: "installing" }));
+  env.PUI_APPLY_STAGED = "1";
+  assert.equal(run("lock", "update", "123", String(owner.pid)), "borrowed");
+  run("commit", prepare());
+  fs.writeFileSync(status, JSON.stringify({ id: owner.id, result: "success" }));
+  const appLock = path.join(path.dirname(state), "app-mode.lock");
+  for (let i=0; i<100 && fs.existsSync(appLock); i++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(!fs.existsSync(appLock));
+  const fallback = JSON.parse(fs.readFileSync(state));
+  assert.equal(fallback.revision, 12);
+  assert.equal(Object.keys(fallback.files).length, 4);
+  assert.ok(!fs.existsSync(catalog));
+  assert.equal(run("verify"), "Desktop");
+
+  fs.writeFileSync(lock, JSON.stringify({ ...owner, macCatalog: true }));
+  fs.writeFileSync(status, JSON.stringify({ id: owner.id, phase: "installing" }));
+  const upgraded = prepare();
+  assert.ok(fs.existsSync(catalog));
+  assert.equal(run("verify"), "Desktop");
+  run("undo", upgraded);
+  assert.deepEqual(JSON.parse(fs.readFileSync(state)), fallback);
+  assert.ok(!fs.existsSync(catalog));
+  fs.unlinkSync(lock);
+  delete env.PUI_APPLY_STAGED;
+  run("commit", prepare("reinstall", "Desktop"));
+  assert.ok(fs.existsSync(catalog));
+  assert.equal(run("verify"), "Desktop");
+});
+
+test("Mac catalog ownership follows the desktop revision through upgrade, rollback and removal", unix, t => {
+  const { home, app, run, state, prepare } = fixture(t);
+  const stackFile = path.join(home, "stack.json");
+  const stack = JSON.parse(fs.readFileSync(stackFile));
+  const catalog = path.join(app, "Contents/Resources/Assets.car");
+  stack.desktop.macRevision = 8;
+  fs.writeFileSync(stackFile, JSON.stringify(stack));
+  run("commit", prepare());
+  const legacy = fs.readFileSync(state, "utf8");
+  assert.ok(!fs.existsSync(catalog));
+  stack.desktop.macRevision = 9;
+  fs.writeFileSync(stackFile, JSON.stringify(stack));
+  fs.writeFileSync(catalog, "foreign");
+  assert.throws(() => prepare(), /Unowned files/);
+  assert.equal(fs.readFileSync(catalog, "utf8"), "foreign");
+  fs.unlinkSync(catalog);
+  const id = prepare();
+  assert.equal(run("verify"), "Desktop");
+  assert.ok(fs.existsSync(catalog));
+  run("undo", id);
+  assert.equal(fs.readFileSync(state, "utf8"), legacy);
+  assert.ok(!fs.existsSync(catalog));
+  run("commit", prepare());
+  fs.appendFileSync(catalog, "edited");
+  assert.throws(() => run("verify"), /integrity/);
+  run("remove");
+  assert.match(fs.readFileSync(catalog, "utf8"), /edited$/);
+});
+
 // Windows can reuse a child PID immediately under a parallel test load.
 const exitedPid = 0x7fffffff;
 function interruptedApply(fixture, type = "install", mode = "Web") {

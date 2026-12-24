@@ -9,7 +9,7 @@ const repoRoot = path.resolve(__dirname, "..");
 const iconScript = path.join(repoRoot, "lib", "pui-icons.js");
 const browserSizes = [16, 24, 32, 48, 64];
 const pwaSizes = [72, 96, 128, 192, 256, 384, 512];
-const maskableSizes = [128, 192, 256, 384, 512];
+const maskableSizes = [128, 192, 256, 384, 512, 1024];
 const appleIcons = [
   ["icon-120.png", 120],
   ["icon-152.png", 152],
@@ -65,6 +65,52 @@ function write(root, relativePath, content) {
   fs.writeFileSync(target, content);
   return target;
 }
+
+test("reapply updates PNG favicon URLs in HTML and both RSC encodings", () => {
+  const { patchHtml, patchRscLinks } = require(iconScript);
+  const html = '<link rel="icon" href="/favicon.ico?hash&v=2" type="image/png" sizes="32x32"/>';
+  const rsc = '["$","link","8",{"rel":"icon","href":"/favicon.ico?hash&v=2","type":"image/png","sizes":"32x32"}]';
+  const embedded = html + rsc.replaceAll('"', '\\"');
+  assert.equal(patchHtml(embedded), embedded.replaceAll("v=2", "v=4"));
+  assert.equal(patchRscLinks(rsc), rsc.replace("v=2", "v=4"));
+});
+
+test("replacing a PUI-created touch icon retains only the removal marker", (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-icons-upgrade-"));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const { applyIcons } = require(iconScript);
+  const assets = path.join(repoRoot, "assets", "icons");
+  const app = path.join(temp, ".next/server/app");
+  const touch = write(temp, "public/icons/icon-120.png", "previous PUI artwork");
+  write(temp, "public/icons/icon-120.png.pui-created", "");
+  const original = write(temp, "public/icons/apple-touch-icon.png.pui-original", "upstream");
+  write(temp, "public/icons/apple-touch-icon.png", "previous PUI artwork");
+  write(app, "favicon.ico.body", "favicon");
+  write(app, "favicon.ico.meta", '{"headers":{}}');
+  write(app, "page.js", "export {}");
+  write(app, "index.html", '<link rel="apple-touch-icon" href="/icons/icon-120.png?v=3" sizes="120x120" type="image/png"/>');
+  write(app, "index.rsc", "");
+  const oldIcons = [128, 192, 256, 384, 512].map(size => ({
+    src: `/icons/maskable-${size}.png?v=3`, sizes: `${size}x${size}`, type: "image/png", purpose: "maskable",
+  }));
+  const body = write(app, "manifest.webmanifest.body", JSON.stringify({ icons: oldIcons }));
+  const route = write(app, "manifest.webmanifest/route.js", `const manifest={icons:${JSON.stringify(oldIcons)}};`);
+  const worker = write(temp, "public/sw.js", 'const cached=["/icons/apple-touch-icon.png?v=3"];');
+
+  assert.ok(applyIcons(assets, temp) > 0);
+  assert.equal(fs.existsSync(touch + ".pui-created"), true);
+  assert.equal(fs.existsSync(touch + ".pui-original"), false);
+  assert.equal(fs.readFileSync(original, "utf8"), "upstream");
+  assert.deepEqual(fs.readFileSync(touch), fs.readFileSync(path.join(assets, "icon-120.png")));
+  assert.equal(fs.existsSync(path.join(temp, "public/icons/maskable-1024.png.pui-created")), true);
+  for (const file of [body, route]) {
+    assert.match(fs.readFileSync(file, "utf8"), /maskable-1024\.png\?v=4/);
+    assert.doesNotMatch(fs.readFileSync(file, "utf8"), /v=3/);
+  }
+  assert.match(fs.readFileSync(path.join(app, "index.html"), "utf8"), /icon-120\.png\?v=4/);
+  assert.match(fs.readFileSync(worker, "utf8"), /apple-touch-icon\.png\?v=4/);
+  assert.equal(applyIcons(assets, temp), 0);
+});
 
 test("apply installs every icon in its browser, PWA, or Apple context", (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pui-icons-"));
@@ -133,13 +179,13 @@ test("apply installs every icon in its browser, PWA, or Apple context", (t) => {
     manifest.icons.map(({ src, sizes, type, purpose }) => ({ src, sizes, type, purpose })),
     [
       ...pwaSizes.map((size) => ({
-        src: `/icons/icon-${size}.png?v=2`,
+        src: `/icons/icon-${size}.png?v=4`,
         sizes: `${size}x${size}`,
         type: "image/png",
         purpose: "any",
       })),
       ...maskableSizes.map((size) => ({
-        src: `/icons/maskable-${size}.png?v=2`,
+        src: `/icons/maskable-${size}.png?v=4`,
         sizes: `${size}x${size}`,
         type: "image/png",
         purpose: "maskable",
@@ -151,8 +197,8 @@ test("apply installs every icon in its browser, PWA, or Apple context", (t) => {
   for (const size of browserSizes) assert.match(pageText, new RegExp(`icon-${size}\\.png`));
   for (const [name] of appleIcons) assert.match(pageText, new RegExp(name.replace(".", "\\.")));
   assert.doesNotMatch(pageText, /icon-72\.png/);
-  for (const size of browserSizes) assert.match(pageText, new RegExp(`icon-${size}\\.png\\?v=2`));
-  for (const [name] of appleIcons) assert.match(pageText, new RegExp(`${name.replace(".", "\\.")}\\?v=2`));
+  for (const size of browserSizes) assert.match(pageText, new RegExp(`icon-${size}\\.png\\?v=4`));
+  for (const [name] of appleIcons) assert.match(pageText, new RegExp(`${name.replace(".", "\\.")}\\?v=4`));
 
   for (const output of [html, rsc]) {
     const content = fs.readFileSync(output, output.endsWith(".rsc") ? "latin1" : "utf8");
@@ -160,19 +206,19 @@ test("apply installs every icon in its browser, PWA, or Apple context", (t) => {
     for (const [name] of appleIcons) assert.match(content, new RegExp(name.replace(".", "\\.")));
     assert.match(content, /favicon\.ico\?hash/);
     assert.doesNotMatch(content, /image\/x-icon|512x512[^\n]*favicon/);
-    for (const size of browserSizes) assert.match(content, new RegExp(`icon-${size}\\.png\\?v=2`));
-    for (const [name] of appleIcons) assert.match(content, new RegExp(`${name.replace(".", "\\.")}\\?v=2`));
-    assert.match(content, /favicon\.ico\?hash&v=2/);
+    for (const size of browserSizes) assert.match(content, new RegExp(`icon-${size}\\.png\\?v=4`));
+    for (const [name] of appleIcons) assert.match(content, new RegExp(`${name.replace(".", "\\.")}\\?v=4`));
+    assert.match(content, /favicon\.ico\?hash&v=4/);
   }
   for (const size of pwaSizes) assert.match(fs.readFileSync(manifestRoute, "utf8"), new RegExp(`icon-${size}\\.png`));
-  for (const size of pwaSizes) assert.match(fs.readFileSync(manifestRoute, "utf8"), new RegExp(`icon-${size}\\.png\\?v=2`));
+  for (const size of pwaSizes) assert.match(fs.readFileSync(manifestRoute, "utf8"), new RegExp(`icon-${size}\\.png\\?v=4`));
   for (const size of maskableSizes) {
     assert.match(fs.readFileSync(manifestRoute, "utf8"), new RegExp(`maskable-${size}\\.png`));
-    assert.match(fs.readFileSync(manifestRoute, "utf8"), new RegExp(`maskable-${size}\\.png\\?v=2`));
+    assert.match(fs.readFileSync(manifestRoute, "utf8"), new RegExp(`maskable-${size}\\.png\\?v=4`));
   }
-  assert.match(fs.readFileSync(serviceWorker, "utf8"), /icon-192\.png\?v=2/);
-  assert.match(fs.readFileSync(serviceWorker, "utf8"), /icon-512\.png\?v=2/);
-  assert.match(fs.readFileSync(serviceWorker, "utf8"), /apple-touch-icon\.png\?v=2/);
+  assert.match(fs.readFileSync(serviceWorker, "utf8"), /icon-192\.png\?v=4/);
+  assert.match(fs.readFileSync(serviceWorker, "utf8"), /icon-512\.png\?v=4/);
+  assert.match(fs.readFileSync(serviceWorker, "utf8"), /apple-touch-icon\.png\?v=4/);
 });
 
 test("every install and update entry point uses the shared icon helper", () => {
@@ -245,13 +291,13 @@ test("apply patches Pi Web 0.22 dynamic manifest route and 5083.js layout metada
   assert.equal(first.status, 0, first.stderr || first.stdout);
 
   const layoutText = fs.readFileSync(layout, "utf8");
-  for (const size of browserSizes) assert.match(layoutText, new RegExp(`icon-${size}\\.png\\?v=2`));
-  for (const [name] of appleIcons) assert.match(layoutText, new RegExp(`${name.replace(".", "\\.")}\\?v=2`));
+  for (const size of browserSizes) assert.match(layoutText, new RegExp(`icon-${size}\\.png\\?v=4`));
+  for (const [name] of appleIcons) assert.match(layoutText, new RegExp(`${name.replace(".", "\\.")}\\?v=4`));
   assert.equal(fs.existsSync(`${layout}.pui-original`), true);
 
   const routeText = fs.readFileSync(manifestRoute, "utf8");
-  for (const size of pwaSizes) assert.match(routeText, new RegExp(`icon-${size}\\.png\\?v=2`));
-  for (const size of maskableSizes) assert.match(routeText, new RegExp(`maskable-${size}\\.png\\?v=2`));
+  for (const size of pwaSizes) assert.match(routeText, new RegExp(`icon-${size}\\.png\\?v=4`));
+  for (const size of maskableSizes) assert.match(routeText, new RegExp(`maskable-${size}\\.png\\?v=4`));
   assert.equal(fs.existsSync(`${manifestRoute}.pui-original`), true);
 
   const { applyIcons } = require(iconScript);

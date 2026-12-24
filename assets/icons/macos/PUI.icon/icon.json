@@ -1,0 +1,16 @@
+{
+  "fill-specializations": [
+    { "value": "system-light" },
+    { "appearance": "dark", "value": "system-dark" }
+  ],
+  "groups": [
+    {
+      "layers": [
+        { "name": "PUI", "image-name": "PUI.svg", "glass": true }
+      ],
+      "shadow": { "kind": "neutral", "opacity": 0.5 },
+      "translucency": { "enabled": false, "value": 0 }
+    }
+  ],
+  "supported-platforms": { "squares": "shared" }
+}

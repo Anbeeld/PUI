@@ -50,7 +50,7 @@ A synthetic adapter `loadMcpConfig` probe retained footer off, lazy Playwright, 
 
 ## Patch decisions
 
-The probes below used published files and individual transforms, including helpers invoked outside their version guards. A match proves a text rewrite only. Compare against the [ownership contracts](patches.md) and [README patch inventory](../README.md) before dropping a behavior.
+The probes below used published files and individual transforms, including helpers invoked outside their version guards. A match proves a text rewrite only. Compare against the [ownership contracts](patches.md) and [component reference](components.md) before dropping a behavior.
 
 ### Pi runtime and package patches
 

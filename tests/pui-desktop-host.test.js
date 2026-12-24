@@ -7,7 +7,8 @@ const { spawnSync } = require("node:child_process");
 const stack = require("../stack.json");
 
 test("Desktop revision and exact WebView2 build inputs are independent of the backend release", () => {
-  assert.equal(stack.desktop?.revision, 3);
+  assert.equal(stack.desktop?.revision, 7);
+  assert.equal(stack.desktop.macRevision, 11);
   assert.equal(stack.desktop.sdkVersion, "1.0.4402.50");
   assert.equal(stack.desktop.sdkSha256, "ce932a5fc2e49a050839434eec3d31f8ff0b7cb8e2ffcc79cb541b256f4b1f2b");
 });

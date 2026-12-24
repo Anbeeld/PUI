@@ -48,4 +48,4 @@ Updates wait for managed work to become idle. If a change fails, the updater att
 
 Doctor verifies exact identity and bridge state without writing and reports systemd status separately. Standard uninstall removes only intact PUI-owned integration; `--full` also removes managed packages, Pi Web, and standalone Pi while preserving user projects, sessions, authentication, skills, and unrelated settings.
 
-See the main [README](../README.md) for install options and ownership details.
+See the main [README](../README.md) for install options and the [patch reference](patches.md) for ownership details.

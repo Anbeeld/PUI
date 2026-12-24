@@ -38,9 +38,12 @@ try {
   assert.equal(applyIcons(icons, piWebRoot), 0);
   assert.ok(applyBranding(piWebRoot) > 0);
   const layout = read(".next/server/chunks/5083.js");
-  assert.ok(layout.includes('applicationName:"PUI"') && layout.includes('icon-32.png?v=2'));
+  assert.ok(layout.includes('applicationName:"PUI"') && layout.includes('icon-32.png?v=4'));
   const manifest = read(".next/server/app/manifest.webmanifest/route.js");
-  assert.ok(manifest.includes('PI_WEB_APP_NAME?.trim()||"PUI"') && manifest.includes("maskable-512.png?v=2"));
+  assert.ok(manifest.includes('PI_WEB_APP_NAME?.trim()||"PUI"') && manifest.includes("maskable-512.png?v=4"));
+  assert.ok(manifest.includes('maskable-1024.png?v=4'));
+  assert.ok(layout.includes('apple-touch-icon.png?v=4'));
+  assert.ok(read("public/sw.js").includes('apple-touch-icon.png?v=4'));
   const app = ".next/static/chunks/app";
   const page = fs.readdirSync(path.join(piWebRoot, app)).find(name => /^page-.*\.js$/.test(name));
   for (const [file, runtime] of [[app + "/" + page, "i"], [".next/server/app/page.js", "e"]]) {

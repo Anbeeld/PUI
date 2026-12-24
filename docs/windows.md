@@ -89,4 +89,4 @@ Doctor checks installed identity, bridge, mode, startup registration and server 
 
 Uninstall removes verified app files and integration entries. It preserves modified shortcuts and the WebView2 profile. `-Full` also removes managed packages, Pi Web and standalone Pi. Both preserve user projects, sessions, authentication, skills and unrelated settings.
 
-See the main [README](../README.md) for install options and ownership details.
+See the main [README](../README.md) for install options and the [patch reference](patches.md) for ownership details.

@@ -9,9 +9,9 @@
 - The default Pi profile (`~/.pi/agent`)
 - `curl` for network and health checks
 - Network access to the npm registry for packages and GitHub for release downloads
-- For local Desktop builds, Swift and the macOS SDK from Xcode Command Line Tools, plus `iconutil` and `codesign`
+- For local Desktop builds, Swift and the macOS SDK from Xcode Command Line Tools, plus `codesign`
 
-PUI checks the Desktop prerequisites only when it needs to build the app. Missing build tools or an unsupported architecture trigger a warning and switch the installation to **Web**, even if you explicitly request Desktop. Once setup succeeds, updates keep that choice. Compilation, icon generation, signing and WebKit runtime check failures stop setup before package changes.
+PUI checks the Desktop prerequisites only when it needs to build the app. Missing build tools or an unsupported architecture trigger a warning and switch the installation to **Web**, even if you explicitly request Desktop. Once setup succeeds, updates keep that choice. PUI ships prebuilt icons. Compilation, resource copying, signing and WebKit runtime check failures stop setup before package changes.
 
 ## Install
 
@@ -61,6 +61,8 @@ Both modes use Pi Web for session collaboration. The five tools—`session_list`
 
 Upgrading to v1.5.0 defaults to Desktop if no mode is recorded. The same [build checks and Web fallback](#prerequisites) apply. Updates preserve a saved Web choice. To skip the first build when migrating, run the full `./install.sh --app-mode Web` from this release.
 
+When the published v1.5.0 updater upgrades Desktop, it installs the new logo on a white tile. The next update adds the adaptive Icon Composer version. To get it sooner, [reinstall the app](#switch-or-repair-the-mac-app) from a checkout matching the upgraded release.
+
 Normal updates leave a missing LaunchAgent unregistered. A full install without `--no-pwa` or an app reinstall recreates a missing LaunchAgent. If macOS has disabled the job, PUI leaves it disabled and starts Pi Web separately when needed.
 
 ```bash
@@ -78,4 +80,4 @@ Doctor checks installed identity, the bridge, app mode, LaunchAgent and server h
 
 Uninstall removes intact PUI-owned app and login integration and preserves modified files. Add `--full` to remove managed packages, Pi Web and standalone Pi. Both options preserve projects, sessions, authentication, skills and unrelated settings.
 
-See the main [README](../README.md) for install options and ownership details.
+See the main [README](../README.md) for install options and the [patch reference](patches.md) for ownership details.

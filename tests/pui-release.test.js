@@ -17,7 +17,7 @@ const {
 test("the repository release pins every managed direct component", () => {
   const release = loadRelease(repoRoot);
   assert.deepEqual(validateRelease(release), []);
-  assert.equal(release.version, "1.5.0");
+  assert.equal(release.version, "1.5.1");
   assert.equal(release.stack.reasoningSummaryPatch.revision, 27, "Pi must serialize shell and mutation batches");
   assert.equal(release.stack.backgroundTasksPromptPatch.revision, 8, "Background tasks must support session-local cancellation");
   assert.equal(release.stack.sessionCommunicationPatch.revision, 4, "Pi Web must prepare MCP for goal prompts");
@@ -99,11 +99,55 @@ test("v1.5.0 requires an exact WebView2 SDK pin and a positive desktop revision"
   assert.deepEqual(validateRelease(release), []);
 });
 
+test("separate Mac revisions require catalog builds while historical shared releases stay valid", () => {
+  const release = loadRelease(repoRoot);
+  release.version = "1.5.1";
+  for (const value of [undefined, null, 0, 8, 9.5, "11", 12, Number.MAX_SAFE_INTEGER + 1]) {
+    release.stack.desktop.macRevision = value;
+    assert.match(validateRelease(release).join(), /desktop.macRevision/);
+  }
+  delete release.stack.desktop.macRevision;
+  assert.match(validateRelease(release).join(), /desktop.macRevision/);
+  release.version = "1.5.0";
+  release.stack.desktop.revision = 3;
+  assert.deepEqual(validateRelease(release), []);
+});
+
+test("split desktop releases require the complete published web icon set", () => {
+  const { BROWSER_SIZES, PWA_SIZES, MASKABLE_SIZES, APPLE_ICONS } = require("../lib/pui-icons.js");
+  const release = loadRelease(repoRoot);
+  release.repoRoot = path.join(repoRoot, "tests", "fixtures");
+  const errors = validateRelease(release);
+  const expected = [
+    ...[...BROWSER_SIZES, ...PWA_SIZES].map(size => `icon-${size}.png`),
+    ...MASKABLE_SIZES.map(size => `maskable-${size}.png`),
+    ...APPLE_ICONS.map(([name]) => name),
+  ];
+  assert.ok(errors.includes("missing required release file lib/pui-icons.js"));
+  const prefix = "missing required release file assets/icons/";
+  assert.deepEqual(errors.filter(e => e.startsWith(prefix) && e.endsWith(".png"))
+    .map(e => e.slice(prefix.length)).sort(), expected.sort());
+  delete release.stack.desktop.macRevision;
+  release.stack.desktop.revision = 3;
+  release.version = "1.5.0";
+  assert.ok(!validateRelease(release).includes(prefix + "maskable-1024.png"));
+});
+
 test("Windows and Mac app sources are required only from v1.5.0 onward", () => {
   const release = loadRelease(repoRoot);
   release.repoRoot = path.join(repoRoot, "tests", "fixtures");
   release.version = "1.5.0";
+  release.stack.desktop.revision = 7;
+  release.stack.desktop.macRevision = 11;
   const missing = validateRelease(release);
+  delete release.stack.desktop.macRevision;
+  release.stack.desktop.revision = 8;
+  const legacy = validateRelease(release);
+  for (const file of ["Assets.car", "PUI.icns"]) {
+    const error = "missing required release file assets/icons/macos/" + file;
+    assert.ok(missing.includes(error), file);
+    assert.ok(!legacy.includes(error), file);
+  }
   release.version = "1.4.1";
   const historical = validateRelease(release);
   for (const file of [

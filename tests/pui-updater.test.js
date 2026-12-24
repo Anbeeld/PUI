@@ -724,6 +724,7 @@ test("update lock identifies the active transaction", (t) => {
   t.after(release);
   const lock = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
   assert.equal(lock.pid, process.pid);
+  assert.equal(lock.macCatalog, true);
   assert.match(lock.id, /^\d+-\d+$/);
 });
 

@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading;
@@ -12,6 +13,9 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
+
+[assembly: AssemblyTitle("PUI")]
+[assembly: AssemblyProduct("PUI")]
 
 static class Pui
 {
@@ -252,22 +256,94 @@ static class Pui
 
     sealed class DesktopWindow : Form
     {
+        const int IDI_APPLICATION = 32512;
+        const uint IMAGE_ICON = 1;
+        const int WM_SETICON = 0x0080;
+        const int ICON_SMALL = 0;
+        const int ICON_BIG = 1;
+        const int SM_CXSMICON = 49;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr GetModuleHandle(string moduleName);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr LoadImage(IntPtr hInst, IntPtr name, uint type, int cx, int cy, uint fuLoad);
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")]
+        static extern bool DestroyIcon(IntPtr hIcon);
         [DllImport("user32.dll")]
         static extern uint GetDpiForWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        static extern int GetSystemMetrics(int nIndex);
+        [DllImport("user32.dll")]
+        static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
 
         [StructLayout(LayoutKind.Sequential)]
         struct Rect { public int Left, Top, Right, Bottom; }
+
+        IntPtr _bigIcon;
+        IntPtr _smallIcon;
+        bool _applyingIcons;
+
+        uint CurrentDpi()
+        {
+            try
+            {
+                uint dpi = GetDpiForWindow(Handle);
+                if (dpi > 0) return dpi;
+            }
+            catch (EntryPointNotFoundException) { } // Windows 10 before version 1607
+            using (var graphics = CreateGraphics()) return (uint)Math.Round(graphics.DpiX);
+        }
+
+        static int SmallIconSize(uint dpi)
+        {
+            int size;
+            try { size = GetSystemMetricsForDpi(SM_CXSMICON, dpi); }
+            catch (EntryPointNotFoundException) { size = GetSystemMetrics(SM_CXSMICON); }
+            return size < 16 ? 16 : size;
+        }
+
+        void ApplyWindowIcons(uint dpi)
+        {
+            IntPtr module = GetModuleHandle(null);
+            int bigSize = (int)Math.Round(24.0 * dpi / 96.0);
+            if (bigSize < 16) bigSize = 16;
+            int smallSize = SmallIconSize(dpi);
+
+            _applyingIcons = true;
+            try
+            {
+                IntPtr newBig = LoadImage(module, (IntPtr)IDI_APPLICATION, IMAGE_ICON, bigSize, bigSize, 0);
+                if (newBig != IntPtr.Zero)
+                {
+                    SendMessage(Handle, WM_SETICON, (IntPtr)ICON_BIG, newBig);
+                    if (_bigIcon != IntPtr.Zero) DestroyIcon(_bigIcon);
+                    _bigIcon = newBig;
+                }
+
+                IntPtr newSmall = LoadImage(module, (IntPtr)IDI_APPLICATION, IMAGE_ICON, smallSize, smallSize, 0);
+                if (newSmall != IntPtr.Zero)
+                {
+                    SendMessage(Handle, WM_SETICON, (IntPtr)ICON_SMALL, newSmall);
+                    if (_smallIcon != IntPtr.Zero) DestroyIcon(_smallIcon);
+                    _smallIcon = newSmall;
+                }
+            }
+            finally { _applyingIcons = false; }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyWindowIcons(CurrentDpi());
+        }
 
         protected override void OnLoad(EventArgs e)
         {
             // Preserve the original logical size on the monitor selected by CenterScreen.
             var area = Screen.FromControl(this).WorkingArea;
-            double dpi;
-            try { dpi = GetDpiForWindow(Handle); }
-            catch (EntryPointNotFoundException) // Windows 10 before version 1607
-            {
-                using (var graphics = CreateGraphics()) dpi = graphics.DpiX;
-            }
+            double dpi = CurrentDpi();
             int width = Math.Min(area.Width, (int)Math.Round(1200 * dpi / 96));
             int height = Math.Min(area.Height, (int)Math.Round(850 * dpi / 96));
             SetBounds(area.Left + (area.Width - width) / 2, area.Top + (area.Height - height) / 2, width, height);
@@ -276,16 +352,49 @@ static class Pui
 
         protected override void WndProc(ref Message m)
         {
+            // Block WinForms' UpdateWindowIcon from overwriting our DPI-matched icons with DefaultIcon.
+            if (m.Msg == WM_SETICON && !_applyingIcons)
+            {
+                m.Result = IntPtr.Zero;
+                return;
+            }
             // Apply Windows' suggested outer bounds. DockStyle.Fill tracks the new client area.
             const int WM_DPICHANGED = 0x02E0;
             if (m.Msg == WM_DPICHANGED)
             {
                 var bounds = (Rect)m.GetLParam(typeof(Rect));
                 Bounds = Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+                uint dpi = (uint)(m.WParam.ToInt64() & 0xFFFF);
+                if (dpi > 0) ApplyWindowIcons(dpi);
                 m.Result = IntPtr.Zero;
                 return;
             }
             base.WndProc(ref m);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && IsHandleCreated)
+            {
+                _applyingIcons = true;
+                try
+                {
+                    if (_bigIcon != IntPtr.Zero) SendMessage(Handle, WM_SETICON, (IntPtr)ICON_BIG, IntPtr.Zero);
+                    if (_smallIcon != IntPtr.Zero) SendMessage(Handle, WM_SETICON, (IntPtr)ICON_SMALL, IntPtr.Zero);
+                }
+                finally { _applyingIcons = false; }
+            }
+            base.Dispose(disposing);
+            if (_bigIcon != IntPtr.Zero)
+            {
+                DestroyIcon(_bigIcon);
+                _bigIcon = IntPtr.Zero;
+            }
+            if (_smallIcon != IntPtr.Zero)
+            {
+                DestroyIcon(_smallIcon);
+                _smallIcon = IntPtr.Zero;
+            }
         }
     }
 
@@ -293,8 +402,7 @@ static class Pui
     {
         Application.EnableVisualStyles();
         int code = 0;
-        using (var form = new DesktopWindow { Text = "PUI", StartPosition = FormStartPosition.CenterScreen,
-                                              Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) })
+        using (var form = new DesktopWindow { Text = "PUI", StartPosition = FormStartPosition.CenterScreen })
         using (var view = new WebView2 { Dock = DockStyle.Fill })
         using (var events = new System.Windows.Forms.Timer { Interval = 200 })
         {

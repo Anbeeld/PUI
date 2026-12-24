@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const {
-  macBundleFiles, macBundleMatches, macLaunchAgentText, macLaunchAgentMatches, macControl,
+  macBundleFiles, macBundleMatches, macLaunchAgentText, macLaunchAgentMatches, macControl, validateMacState,
 } = require("../lib/pui-updater.js");
 
 const macTest = process.platform === "win32" ? test.skip : test;
@@ -92,6 +92,22 @@ macTest("Mac inventory and canonical LaunchAgent reject drift and links", t => {
   assert.equal(macBundleMatches(bundle, files), false);
   fs.symlinkSync(executable, path.join(bundle, "other"));
   assert.throws(() => macBundleFiles(bundle));
+});
+
+macTest("Mac manifest requires exactly the catalog files for its desktop revision", t => {
+  const { files, piweb } = fixture(t);
+  const state = { mode: "Desktop", agent: null, piweb, node: process.execPath, url: "http://127.0.0.1:30141" };
+  const catalog = { ...files, "Contents/Resources/Assets.car": "a".repeat(64) };
+  const parse = (revision, files) => validateMacState(JSON.stringify({ ...state, revision, files }), "fixture");
+  assert.deepEqual(parse(8, files).files, files);
+  assert.throws(() => parse(8, catalog), /Invalid PUI app manifest/);
+  assert.throws(() => parse(9, files), /Invalid PUI app manifest/);
+  assert.deepEqual(parse(9, catalog).files, catalog);
+  assert.deepEqual(parse(12, files).files, files);
+  assert.throws(() => parse(12, catalog), /Invalid PUI app manifest/);
+  assert.throws(() => parse(13, files), /Invalid PUI app manifest/);
+  assert.throws(() => parse(9, { ...catalog, "Contents/Resources/Assets.car": "invalid" }), /Invalid PUI app manifest/);
+  assert.throws(() => parse(9, { ...catalog, extra: "a".repeat(64) }), /Invalid PUI app manifest/);
 });
 
 macTest("Mac ownership rejects extra empty directories", t => {

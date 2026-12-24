@@ -109,16 +109,54 @@ function Build-PuiDesktop {
       }
     } finally { $zip.Dispose() }
 
-    # ICO directory entries point directly to the committed PNG bytes.
-    $sizes = @(16, 24, 32, 48, 64, 128, 256)
+    # Windows-only optical padding and explicit 36x36 (150% DPI) frame so sharp 90-degree
+    # corners stay balanced next to rounded taskbar icons; assets/icons/ stays full-bleed.
+    Add-Type -AssemblyName System.Drawing
+    $frames = @(
+      @{ Size = 16; Pad = 0 },
+      @{ Size = 24; Pad = 2 },
+      @{ Size = 32; Pad = 2 },
+      @{ Size = 36; Pad = 2 },
+      @{ Size = 48; Pad = 2 },
+      @{ Size = 64; Pad = 4 },
+      @{ Size = 128; Pad = 6 },
+      @{ Size = 256; Pad = 12 }
+    )
+    $sourceIcon = $null
     $writer = [IO.BinaryWriter]::new([IO.File]::Create($icon))
     try {
+      $sourceIcon = [System.Drawing.Bitmap]::FromFile((Join-Path $Root "assets\icons\icon-512.png"))
       $writer.Write([uint16]0)
       $writer.Write([uint16]1)
-      $writer.Write([uint16]$sizes.Count)
-      $offset = 6 + 16 * $sizes.Count
-      $images = foreach ($size in $sizes) {
-        $png = [IO.File]::ReadAllBytes((Join-Path $Root "assets\icons\icon-$size.png"))
+      $writer.Write([uint16]$frames.Count)
+      $offset = 6 + 16 * $frames.Count
+      $images = foreach ($frame in $frames) {
+        $size = [int]$frame.Size
+        $pad = [int]$frame.Pad
+        if ($pad -eq 0) {
+          $png = [IO.File]::ReadAllBytes((Join-Path $Root "assets\icons\icon-$size.png"))
+        } else {
+          $glyph = $size - 2 * $pad
+          $canvas = $graphics = $stream = $null
+          try {
+            $canvas = [System.Drawing.Bitmap]::new($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $graphics = [System.Drawing.Graphics]::FromImage($canvas)
+            $graphics.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceCopy
+            $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+            $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+            $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
+            $graphics.Clear([System.Drawing.Color]::Transparent)
+            $graphics.DrawImage($sourceIcon, [System.Drawing.Rectangle]::new($pad, $pad, $glyph, $glyph),
+              [System.Drawing.Rectangle]::new(0, 0, $sourceIcon.Width, $sourceIcon.Height), [System.Drawing.GraphicsUnit]::Pixel)
+            $stream = [IO.MemoryStream]::new()
+            $canvas.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+            $png = $stream.ToArray()
+          } finally {
+            if ($stream) { $stream.Dispose() }
+            if ($graphics) { $graphics.Dispose() }
+            if ($canvas) { $canvas.Dispose() }
+          }
+        }
         $edge = [byte]($size % 256)
         $writer.Write([byte[]]@($edge, $edge, 0, 0))
         $writer.Write([uint16]1)
@@ -129,7 +167,10 @@ function Build-PuiDesktop {
         ,$png
       }
       foreach ($png in $images) { $writer.Write([byte[]]$png) }
-    } finally { $writer.Dispose() }
+    } finally {
+      $writer.Dispose()
+      if ($sourceIcon) { $sourceIcon.Dispose() }
+    }
 
     [IO.File]::WriteAllText($config, "static class Endpoint { public const string Url = ""$url""; }")
     # Declare scaling before Windows creates any host or WebView2 window.

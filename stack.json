@@ -242,7 +242,8 @@
     "ls"
   ],
   "desktop": {
-    "revision": 3,
+    "revision": 7,
+    "macRevision": 11,
     "sdkVersion": "1.0.4402.50",
     "sdkSha256": "ce932a5fc2e49a050839434eec3d31f8ff0b7cb8e2ffcc79cb541b256f4b1f2b"
   },

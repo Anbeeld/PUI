@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.1
+
+- Unified PUI’s [icon artwork](docs/patches.md#icon-artwork) into a single 4×4 block `π` source (`assets/icons/logo.json` in emerald `#44A579`, coral `#E48A7A`, and yellow `#EAB65D`). `lib/generate-icons.js` now generates and verifies all web, PWA, Apple touch, and maskable PNGs (including `maskable-1024.png`) as well as the macOS Icon Composer vector (`PUI.svg`), replacing the old recoloring script.
+- Bumped `ICON_VERSION` to `"4"` and fixed icon reapply and uninstall behavior. PUI no longer writes `.pui-original` backups for PUI-created icons, so reapply updates them cleanly in place and uninstall removes them cleanly instead of restoring stale older PUI icons. Reapplying icons onto an already-patched Pi Web build now also updates the favicon cache-busting query string on both `image/x-icon` and `image/png` links so browsers load the updated favicons.
+- Windows Desktop (`desktop.revision` `7`) embeds an 8-frame `PUI.ico` (16–256 px, including 36 px) with transparent optical padding on larger frames, updates window icons cleanly across DPI changes, and sets application metadata so Task Manager displays `PUI`.
+- macOS Desktop (`desktop.macRevision` `11`) now ships prebuilt adaptive Icon Composer (`Assets.car`) and fallback (`PUI.icns`) icon assets, removes `iconutil` and the `swift` interpreter from runtime build prerequisites (requiring `swiftc`, `codesign`, and the macOS SDK), and tracks macOS and Windows Desktop revisions independently so updates on one platform no longer force rebuilds on the other. macOS users upgrading through the published v1.5.0 updater receive the white-tile fallback icon (`PUI.icns`) first; the adaptive Icon Composer icon is added on the next update, or sooner by running `./install.sh --reinstall-app`.
+
 ## v1.5.0
 
 - PUI now builds a native app locally on [Windows](docs/windows.md) with WebView2 and on [macOS](docs/macos.md) with Swift and WebKit. The app stays open across browser restarts. On Windows it has its own WebView2 profile and adapts to each monitor’s display scale.

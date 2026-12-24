@@ -22,13 +22,19 @@ PUI-managed configuration, build overrides, and patch ownership are documented i
 | Structured questions | `@juicesharp/rpiv-ask-user-question` | `~/.config/rpiv-ask-user-question/config.json` | Typed choices, free-form answers, and compact PUI-managed model guidance |
 | File navigation | Pi built-in tools | Skill loader | Scoped content searches, glob discovery and targeted reads |
 | Background tasks | `@99percentpeople/pi-background-tasks` | Pi package entry + PUI-owned compatibility patch + native dependency | `bg_*` pipe and PTY tasks with compact guidance, per-session activity for Pi Web's idle gate, structured termination failures, single-shot PTY teardown, and verified/rebuildable `node-pty` |
-| Reasoning-summary modes | PUI-owned `pui-reasoning-summary` extension | `~/.config/pui/reasoning-summaries.json` | Per-model Responses request modes with provider-qualified precedence; new configurations leave upstream defaults intact and updates preserve existing overrides |
-| Automatic session titles | PUI-owned `pui-session-title` extension | `~/.config/pui/session-titles.json` | Concurrent first-prompt naming through ordered exact-or-fuzzy model selectors with active-model fallback |
-| Session communication | PUI-owned `pui-session-communication` extension + Pi Web server patch and sidecar | Pi Web runtime only | `session_list`, `session_get`, `session_send`, `session_start`, and `session_abort`; sending or starting requires an explicit current-user request; attributed peer input, background starts, stopped-session resume, and caller-owned abort |
-| [Compaction recall](patches.md#compaction-recall) | Same `pui-session-communication` extension | Pi Web runtime only | Preserves the latest user text when it fits and offers bounded local `session_recall` on the active branch |
-| Model catalog | PUI-owned `pui-model-catalog` extension | Pi model registry | `model_list` groups authenticated models by provider and reports exact IDs, context limits, capabilities, costs, and reasoning efforts; optional fuzzy filtering resolves user-supplied names |
-| Model policy | PUI-owned `pui-model-policy` extension | Optional `~/.config/pui/model-policy.json` | Missing configuration is unrestricted; provider-grouped exact-model tool `allow` or `deny` rules control prompt visibility and execution |
-| PUI update identity | PUI-owned `pui-update` extension | `~/.pi/agent/extensions/pui-update/manifest.json` | Inert unless invoked; no polling or daemon |
+
+## PUI-owned extensions
+
+| Capability | Extension | Configuration | Notes |
+|---|---|---|---|
+| Skill loader | `pui-skill-loader` | Pi skill catalog | Adds on-demand `load_skill` for exact skill and reference loading, refines four stock file-tool snippets, and defaults Windows Python I/O to UTF-8 when unset |
+| Reasoning-summary modes | `pui-reasoning-summary` | `~/.config/pui/reasoning-summaries.json` | Per-model Responses request modes with provider-qualified precedence; new configurations leave upstream defaults intact and updates preserve existing overrides |
+| Automatic session titles | `pui-session-title` | `~/.config/pui/session-titles.json` | Concurrent first-prompt naming through ordered exact-or-fuzzy model selectors with active-model fallback |
+| Session communication | `pui-session-communication` + Pi Web server patch and sidecar | Pi Web runtime only | `session_list`, `session_get`, `session_send`, `session_start`, and `session_abort`; sending or starting requires an explicit current-user request; attributed peer input, background starts, stopped-session resume, and caller-owned abort |
+| [Compaction recall](patches.md#compaction-recall) | `pui-session-communication` | Pi Web runtime only | Preserves the latest user text when it fits and offers bounded local `session_recall` on the active branch |
+| Model catalog | `pui-model-catalog` | Pi model registry | `model_list` groups authenticated models by provider and reports exact IDs, context limits, capabilities, costs, and reasoning efforts; optional fuzzy filtering resolves user-supplied names |
+| Model policy | `pui-model-policy` | Optional `~/.config/pui/model-policy.json` | Missing configuration is unrestricted; provider-grouped exact-model `allow` or `deny` rules for `tools`, `skills`, or both control prompt visibility, skill catalog filtering, and execution |
+| PUI update identity | `pui-update` | `~/.pi/agent/extensions/pui-update/manifest.json` | Inert unless invoked; no polling or daemon |
 
 ## Repository layout
 
@@ -38,8 +44,8 @@ PUI/
 |-- README.md                  user guide
 |-- stack.json                 managed package and configuration metadata
 |-- package.json               test commands
-|-- assets/icons/              committed browser, PWA, and Apple icons
-|-- desktop/                   Windows and macOS host sources
+|-- assets/icons/              shared logo, generated PNGs and macOS icon assets
+|-- desktop/                   Windows and macOS host sources and Mac icon build script
 |-- assets/pui-update-client.js update-card client
 |-- assets/pui-session-broker.cjs Pi Web session broker sidecar
 |-- extensions/pui-update/     installed update extension source
@@ -53,7 +59,7 @@ PUI/
 |   |-- pui-config.js          structural JSON merge helper
 |   |-- pui-stack.js           stack value reader for shell scripts
 |   |-- pui-branding.js        Pi Web text, metadata, and footer-layout override
-|   |-- pui-icons.js           icon installer and restorer
+|   |-- pui-icons.js           web icon sizes, installation and cache versioning
 |   |-- pui-release.js         exact release and checkpoint validation
 |   |-- pui-app-mode.js        Windows app ownership and transactions
 |   |-- pui-app-mode.ps1       Windows mode selection and shortcuts
@@ -82,7 +88,7 @@ PUI/
 |   |-- pui-session-communication-patch.js Pi Web broker injection and sidecar ownership helper
 |   |-- pui-reasoning-summary-patch.js Responses summary display patch and ownership helper
 |   |-- pui-native-check.js    node-pty verification and rebuild helper
-|   `-- recolor-icons.cjs      icon regeneration utility
+|   `-- generate-icons.js      PNG and Mac vector generator and checker
 |-- install.*, update.*        setup and update entry points
 |-- restart.ps1, restart.sh    restart the installed Pi Web server
 |-- doctor.*, uninstall.*      diagnostics and removal entry points

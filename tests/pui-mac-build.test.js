@@ -8,7 +8,7 @@ const { build, missingPrerequisites } = require("../lib/pui-mac-build");
 const { piWeb, desktop } = require("../stack.json");
 
 const root = path.resolve(__dirname, "..");
-const options = { root, url: piWeb.url, revision: desktop.revision };
+const options = { root, url: piWeb.url, revision: desktop.macRevision };
 
 test("Mac app build rejects external URLs and never overwrites an existing destination", () => {
   assert.throws(() => build({ ...options, destination: root, url: "http://example.org" }), /loopback/);
@@ -18,6 +18,34 @@ test("Mac app build rejects external URLs and never overwrites an existing desti
 test("Mac prerequisites report unsupported platforms without invoking Xcode", () => {
   assert.match(missingPrerequisites("linux", "arm64").join(), /macOS/);
   assert.match(missingPrerequisites("darwin", "ia32").join(), /ia32/);
+});
+
+test("Mac catalog contains the PUI vector and adaptive light and dark icons",
+  { skip: process.platform !== "darwin" || parseInt(os.release(), 10) < 25 }, () => {
+    const catalog = path.join(root, "assets/icons/macos/Assets.car");
+    const entries = JSON.parse(execFileSync("/usr/bin/assetutil", ["--info", catalog]));
+    assert.ok(entries.some(e => e.AssetType === "Vector" && e.Name === "PUI_Assets/PUI"));
+    const icons = entries.filter(e => e.AssetType === "IconImageStack" && e.Name === "PUI");
+    for (const background of ["system-light", "system-dark"]) {
+      assert.ok(icons.some(e => e.Layers[0].Name === "PUI_Assets/" + background), background);
+    }
+  });
+
+test("v1.5.0 updater compatibility build signs the shipped fallback without a catalog", t => {
+  const missing = missingPrerequisites();
+  if (missing.length) { t.skip(missing.join(", ")); return; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pui legacy build "));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const destination = path.join(dir, "PUI.app");
+  build({ ...options, destination, revision: 12 });
+  const contents = path.join(destination, "Contents");
+  const plist = JSON.parse(execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", path.join(contents, "Info.plist")]));
+  assert.equal(plist.CFBundleVersion, "12");
+  assert.equal(plist.CFBundleIconName, undefined);
+  assert.equal(plist.CFBundleIconFile, "PUI.icns");
+  assert.deepEqual(fs.readdirSync(path.join(contents, "Resources")), ["PUI.icns"]);
+  assert.ok(fs.readFileSync(path.join(contents, "Resources/PUI.icns"))
+    .equals(fs.readFileSync(path.join(root, "assets/icons/macos/PUI.icns"))));
 });
 
 test("Mac app compiles, signs, and checks WebKit without installed state or a backend", (t) => {
@@ -30,27 +58,49 @@ test("Mac app compiles, signs, and checks WebKit without installed state or a ba
   execFileSync("/usr/bin/codesign", ["--verify", "--strict", destination]);
   const contents = path.join(destination, "Contents");
   const plist = JSON.parse(execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", path.join(contents, "Info.plist")]));
-  assert.equal(plist.CFBundleVersion, String(desktop.revision));
+  assert.equal(plist.CFBundleVersion, String(desktop.macRevision));
   assert.equal(plist.CFBundleExecutable, "PUI");
   assert.equal(plist.PUIURL, piWeb.url);
+  assert.equal(plist.CFBundleIconName, "PUI");
+  assert.equal(plist.CFBundleIconFile, "PUI.icns");
+  for (const file of ["Assets.car", "PUI.icns"]) {
+    const shipped = fs.readFileSync(path.join(root, "assets/icons/macos", file));
+    assert.ok(fs.readFileSync(path.join(contents, "Resources", file)).equals(shipped), file);
+  }
   const icon = path.join(contents, "Resources", plist.CFBundleIconFile);
   const iconset = path.join(dir, "Extracted.iconset");
   execFileSync("/usr/bin/iconutil", ["-c", "iconset", icon, "-o", iconset]);
   const retina = path.join(iconset, "icon_512x512@2x.png");
   assert.ok(fs.existsSync(retina), "Missing 1024px Retina icon");
-  const result = execFileSync("/usr/bin/xcrun", ["swift", "-", retina], { input: `
+  const result = execFileSync("/usr/bin/xcrun", ["swift", "-", retina, iconset], { input: `
     import AppKit
     let icon = NSBitmapImageRep(data: try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))!
     print(icon.pixelsWide, icon.pixelsHigh)
-    for (x, y) in [(99, 512), (100, 512), (100, 100), (200, 200), (512, 512), (512, 360)] {
+    for (x, y) in [(99, 512), (100, 512), (100, 100), (200, 200), (338, 338), (338, 454), (686, 570), (454, 454), (338, 686), (686, 338)] {
       let color = icon.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
       if color.alphaComponent < 0.1 { print("clear") }
-      else if color.redComponent < 0.2 && color.greenComponent > 0.4 && color.blueComponent > 0.5 { print("teal") }
+      else if color.redComponent > 0.8 && color.greenComponent > 0.45 && color.greenComponent < 0.62 && color.blueComponent > 0.38 && color.blueComponent < 0.58 { print("coral") }
+      else if color.redComponent > 0.15 && color.redComponent < 0.38 && color.greenComponent > 0.55 && color.greenComponent < 0.75 && color.blueComponent > 0.38 && color.blueComponent < 0.58 { print("emerald") }
+      else if color.redComponent > 0.8 && color.greenComponent > 0.64 && color.greenComponent < 0.82 && color.blueComponent > 0.25 && color.blueComponent < 0.48 { print("yellow") }
       else if min(color.redComponent, color.greenComponent, color.blueComponent) > 0.85 { print("white") }
       else { print("other") }
     }
+    let folder = URL(fileURLWithPath: CommandLine.arguments[2])
+    for (pixels, width) in [(16, 8), (32, 16), (64, 32), (128, 64), (256, 132), (512, 260), (1024, 520)] {
+      let name = pixels == 64 ? "icon_32x32@2x" : pixels == 1024 ? "icon_512x512@2x" : "icon_\\(pixels)x\\(pixels)"
+      let data = try Data(contentsOf: folder.appendingPathComponent(name + ".png"))
+      let frame = NSBitmapImageRep(data: data)!
+      let left = (pixels - width) / 2
+      let row = left + width / 8
+      let coral = frame.colorAt(x: pixels / 2, y: row)!
+      let white = frame.colorAt(x: left - 1, y: row)!
+      if white == coral || !(left..<(left + width * 3 / 4)).allSatisfy({ frame.colorAt(x: $0, y: row) == coral })
+          || frame.colorAt(x: left + width * 3 / 4, y: row) != white {
+        print("Incorrect width or blended edge at", pixels)
+      }
+    }
   ` });
-  assert.equal(result.toString().trim(), "1024 1024\nclear\nteal\nclear\nteal\nteal\nwhite");
+  assert.equal(result.toString().trim(), "1024 1024\nclear\nwhite\nclear\nwhite\ncoral\nemerald\nyellow\nwhite\nemerald\nwhite");
   const exe = path.join(contents, "MacOS", plist.CFBundleExecutable);
   execFileSync(exe, ["--check-runtime"], { env: { HOME: dir }, timeout: 15000 });
   assert.throws(() => execFileSync(exe, ["--unknown"], { timeout: 5000 }), { status: 64 });

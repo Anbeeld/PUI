@@ -23,8 +23,14 @@ for size in [16, 32, 128, 256, 512] {
         context.scaleBy(x: factor, y: factor)
         context.addPath(outline)
         context.clip()
-        context.interpolationQuality = .high
-        context.draw(artwork, in: tile)
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(tile)
+
+        // Snap the logo's four equal cells to device pixels at each resolution.
+        let cell = (520 * factor / 4).rounded()
+        let side = cell * 4 / factor
+        context.interpolationQuality = .none
+        context.draw(artwork, in: tile.insetBy(dx: (tile.width - side) / 2, dy: (tile.height - side) / 2))
         guard let image = context.makeImage(),
               let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
             throw CocoaError(.fileWriteUnknown)

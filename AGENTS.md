@@ -18,7 +18,7 @@ PUI is a composition profile for vanilla Pi. It installs exact upstream componen
 - `uninstall.ps1` and `uninstall.sh` remove owned integration; full mode also removes managed packages and global Pi executables.
 - `lib/pui-config.js` owns JSON backup and merge operations.
 - `lib/pui-stack.js` returns typed `stack.json` values to shell scripts; string values must remain unquoted.
-- PUI-owned patches and build overrides are summarized in `README.md` under **Patches** and documented in detail in `docs/patches.md`, including managed files, ownership boundaries, lifecycle behavior, rollback, and uninstall. Keep patch-specific behavior in those files rather than expanding this instruction file.
+- PUI-owned patches and build overrides are documented in `docs/patches.md`, including managed files, ownership boundaries, lifecycle behavior, rollback, and uninstall. Keep patch-specific behavior in `docs/patches.md` rather than expanding this instruction file or duplicating it in `README.md`.
 - `lib/pui-release.js`, `lib/pui-updater.js`, `lib/pui-update-extension.js`, `lib/pui-skill-loader-extension.js`, and `lib/pui-web-integration.js` own release validation, transaction/rollback, installed identity, the skill-loader lifecycle, and the exact Pi Web bridge.
 - `assets/icons/` contains the complete committed icon source set. Do not edit installed copies as the source of truth.
 
@@ -29,7 +29,7 @@ Keep the PowerShell and shell workflows behaviorally equivalent except for platf
 1. Trace the relevant install, update, doctor, and uninstall paths before editing.
 2. For behaviorally significant or regression-sensitive changes—especially lifecycle, package/config, API/bridge, persistence, security, compatibility, and failure-handling changes—add or update a regression test first and observe it fail. For purely cosmetic, copy, formatting, or mechanical edits, do not add tests solely to satisfy this rule; update an existing assertion only when it intentionally covers the changed contract.
 3. Make the smallest change that restores the intended invariant.
-4. Update user documentation when commands, ownership, requirements, or behavior change. When adding or changing a PUI-owned patch, update the **Code, build, and compatibility changes** table in `README.md` and the detailed contract in `docs/patches.md`.
+4. Update user documentation (`README.md` and platform guides) when commands, requirements, or user-facing behavior change. When adding or changing a PUI-owned patch, update the detailed contract in `docs/patches.md` (and `docs/components.md` if components or owned extensions change).
 5. Run verification proportional to the change before declaring completion: use the complete verification set for behavioral or integration changes, and focused checks for low-risk cosmetic, copy, formatting, or mechanical edits.
 
 Use existing Node.js standard-library helpers unless a new dependency is demonstrably necessary. Propagate package-manager, helper, autostart, and health-check failures instead of reporting success after a partial setup.
