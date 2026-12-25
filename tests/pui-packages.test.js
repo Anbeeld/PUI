@@ -31,7 +31,7 @@ test("PUI manages pi-goal and retires pi-vcc", () => {
 test("PUI owns subagent taxonomy, capabilities, completion delivery, model mapping, and reasoning inheritance", () => {
   assert.deepEqual(stack.subagentsPromptPatch, {
     schemaVersion: 1,
-    revision: 21,
+    revision: 22,
     packagePath: "node_modules/@gotgenes/pi-subagents",
     files: [
       "src/tools/agent-tool.ts",
@@ -62,11 +62,7 @@ test("PUI owns subagent taxonomy, capabilities, completion delivery, model mappi
     schemaVersion: 1,
     maxConcurrent: 128,
     maxQueued: 512,
-    modelMappings: {
-      "gpt-*-astra": "gpt-*-luna",
-      "gpt-*-sol": "gpt-*-luna",
-      "gpt-*-terra": "gpt-*-luna",
-    },
+    modelMappings: {},
   });
   assert.equal(fs.existsSync(path.join(repoRoot, "lib", "pui-subagents-patch.js")), true);
   for (const script of ["install.ps1", "install.sh", "update.ps1", "update.sh"]) {

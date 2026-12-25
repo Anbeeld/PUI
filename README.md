@@ -12,7 +12,7 @@ Pi is a great harness, one of the most efficient on the market. But it's minimal
 
 - **Use the desktop app.** Built locally by default on [Windows](docs/windows.md) and [macOS](docs/macos.md) with a dedicated window and shortcuts. It runs against a local Pi Web server that can start at login, so closing the window leaves active work running.
 - **Or run in a browser or PWA.** Open the same local Pi Web server at `http://127.0.0.1:30141` (the default on Linux, or via Web mode on Windows and macOS), and optionally install it as a PWA for an app-like window.
-- **Parallelize work with subagents.** Delegate independent tasks in the background to *Explore* for code, Git, and PR inspection, *Research* for web and documentation lookup, and *Worker* for implementation.
+- **Parallelize work with subagents.** Delegate independent background tasks to *Explorer* for read-only code, Git, and PR inspection, web research, or checks, and to *Worker* for scoped local commands and file edits.
 - **Work toward a goal.** Set a session objective with `/goal`. By default, the same model [reviews the evidence](docs/patches.md#goal-completion-review) before marking the goal complete, and can resume work or pause for your decision.
 - **Search the web without API keys.** Built-in web search through anonymous Exa and DuckDuckGo, plus direct page fetching with no API keys required.
 - **Automate the browser with Playwright.** Preconfigured Playwright MCP with isolated headless Chrome for browser automation and page inspection.

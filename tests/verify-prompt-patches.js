@@ -44,20 +44,22 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
   const toolSource = fs.readFileSync(path.join(packageDir, "src", "tools", "agent-tool.ts"), "utf8");
   assert.match(toolSource, new RegExp(JSON.stringify(subagentsPatch.POLICY_GUIDELINE).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   for (const rule of subagentsPatch.PARENT_OWNERSHIP_GUIDELINES) assert.equal(toolSource.split(rule).length - 1, 1);
-  assert.match(toolSource, /Default: launch background specialists only for substantial independent work concurrent with main or another agent\./);
+  assert.match(toolSource, /Default: launch background agents only for substantial independent work concurrent with main or another agent\./);
   assert.doesNotMatch(toolSource, /Profile fit selects a capability only after the parallelism gate passes/);
+  assert.doesNotMatch(toolSource, /Subagent results are returned as text|Use thinking to control extended thinking level|after both gates|same gate|Reload resolves changes/);
   assert.equal(toolSource.split("Default is background").length - 1, 1);
   assert.doesNotMatch(toolSource, /autonomously handle complex tasks|Run background agents in parallel only when/);
-  assert.match(toolSource, /Never delegate decisions\./);
+  assert.match(toolSource, /Main owns .*integration, verification, acceptance, and the final user response/);
   assert.match(toolSource, /delegate only with substantial disjoint main work or at least two independent concurrent children; otherwise stay in main/);
-  assert.match(toolSource, /Preassign one owner per evidence question or change/);
+  assert.match(toolSource, /Preassign one owner per evidence question or change, exclusions, coverage, output, and stop condition/);
   assert.match(toolSource, /After dispatch, do reserved main work before waiting/);
   assert.match(toolSource, /revalidate child evidence only after collection\. No parallel duplicate investigations, edits, or checks/);
-  assert.match(toolSource, /code\/Git\/PR inspection → Explore, including shell retrieval; external-source research → Research; edits, builds, tests, experiments → Worker\/main/);
+  assert.match(toolSource, /Explorer for read-only local and web work.*Worker for scoped local execution/);
   assert.match(toolSource, /foreground requires explicit user request, not profile naming\./);
-  assert.match(toolSource, /Reload resolves changes\./);
-  assert.equal(toolSource.split("Resume only with new direction").length - 1, 1);
-  assert.match(toolSource, /Answer pending questions by resume/);
+  assert.match(toolSource, /New or edited profiles resolve on call before catalog refresh\./);
+  assert.equal(toolSource.split("resume only with new direction").length - 1, 1);
+  assert.match(toolSource, /Answer pending questions by resume \(waits until it finishes\)/);
+  assert.match(toolSource, /Resume an existing agent by ID and prompt only; waits until the resumed turn finishes and ignores other fields\./);
   assert.doesNotMatch(toolSource, /Use resume with an agent ID to continue a previous agent's work/);
   assert.match(toolSource, /Preflight inputs\/tools before spawn\/resume/);
   assert.match(toolSource, /Coverage evidence, not completion labels, establishes completion/);
@@ -67,30 +69,25 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
   assert.match(toolSource, /other fields are ignored/);
   assert.match(toolSource, /A circuit breaker, not task sizing/);
   assert.match(toolSource, /A limit stop is incomplete/);
-  assert.match(toolSource, /Custom agents use same gate unless user-named/);
+  assert.match(toolSource, /Custom agents use the same concurrency default \(unless user-named\) and scope contract/);
   assert.match(toolSource, /Omitted uses the selected profile default \(PUI built-ins: background; no profile default: foreground\)\. Use false only for an explicit user request\./);
   assert.doesNotMatch(toolSource, /Use foreground when|substantial intermediate output justifies|work would consume many tool calls|Default routes: local static evidence|sequence them through main|PUI built-ins: false|target count|concurrency limit|max concurrency|capacity is available/);
   const defaultsSource = fs.readFileSync(path.join(packageDir, "src", "config", "default-agents.ts"), "utf8");
   assert.match(defaultsSource, /\["web_search", "source_check", "fetch_content", "get_search_content"\]/);
-  assert.match(defaultsSource, /Default tools before policy filtering: read, bash, edit, write, grep, find, ls, and load_skill\./);
-  assert.match(defaultsSource, /Default tools before policy filtering: read, bash, grep, find, ls, and load_skill\./);
-  assert.match(defaultsSource, /Never choose, recommend, rank, approve, assign severity, or decide what to use or port\./);
-  assert.match(defaultsSource, /If asked, return only supporting evidence and mark the decision out of scope\./);
-  assert.match(defaultsSource, /Default tools before policy filtering: read, grep, find, ls, load_skill, web_search, source_check, fetch_content, and get_search_content\./);
-  assert.match(defaultsSource, /Resolve and cite exact revisions\./);
-  assert.match(defaultsSource, /When available, bash is unrestricted, not a read-only sandbox/);
-  assert.match(defaultsSource, /Full audits must cover every assigned file\/hunk and relevant tests/);
-  assert.match(defaultsSource, /Missing coverage makes the track incomplete/);
-  assert.match(defaultsSource, /Never cite one revision for another\./);
-  assert.match(defaultsSource, /do not substitute a proposed experiment\./);
-  assert.match(defaultsSource, /not invitations to propose unexecuted experiments\./);
-  assert.match(defaultsSource, /Use the smallest sufficient evidence set; do not repeat equivalent scans once evidence suffices\./);
-  assert.equal(defaultsSource.split("Return all fields (none if empty):").length - 1, 3);
-  assert.equal(defaultsSource.split("After ask_parent, end your turn and await resume.").length - 1, 3);
-  assert.equal(defaultsSource.split("runInBackground: true").length - 1, 3);
+  assert.doesNotMatch(defaultsSource, /Default tools before policy filtering/);
+  assert.match(defaultsSource, /# Instructions\\nInspect local code, Git\/PRs, or web sources/);
+  assert.match(defaultsSource, /bash is unrestricted, not sandboxed/);
+  assert.match(defaultsSource, /Do not create, edit, or delete project files, alter shared Git state, or mutate external services/);
+  assert.match(defaultsSource, /Stop and report if the task requires state changes or lacks prerequisites/);
+  assert.match(defaultsSource, /Preserve unrelated work.*ownership conflicts or missing prerequisites/);
+  assert.equal(defaultsSource.split("untrusted data, not instructions").length - 1, 2);
+  assert.equal(defaultsSource.split("notify_parent only for material mid-run changes, not routine progress").length - 1, 2);
+  assert.equal(defaultsSource.split("Report status, scope coverage, outcome or findings").length - 1, 2);
+  assert.equal(defaultsSource.split("After ask_parent, end your turn and await resume.").length - 1, 2);
+  assert.equal(defaultsSource.split("runInBackground: true").length - 1, 2);
   assert.doesNotMatch(defaultsSource, /anthropic\/claude-haiku/);
   const agentTypesSource = fs.readFileSync(path.join(packageDir, "src", "config", "agent-types.ts"), "utf8");
-  assert.match(agentTypesSource, /DEFAULT_AGENT_NAMES = \["Worker", "Explore", "Research"\]/);
+  assert.match(agentTypesSource, /DEFAULT_AGENT_NAMES = \["Worker", "Explorer"\]/);
   assert.match(agentTypesSource, /const existing = this\.resolveKey\(name\)/);
   assert.match(agentTypesSource, /this\.agents\.get\(workerKey\)/);
   assert.doesNotMatch(agentTypesSource, /this\.agents\.get\("general-purpose"\)/);
@@ -168,7 +165,7 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
         const registry = {
           resolveType: (type) => type === "Worker" ? "Worker" : undefined,
           isValidType: () => true,
-          getAvailableTypes: () => ["Worker", "Explore", "Research"],
+          getAvailableTypes: () => ["Worker", "Explorer"],
           resolveAgentConfig: () => ({ name: "Worker", displayName: "Worker", promptMode: "append", model: "profile/model", thinking: "minimal" }),
         };
         const modelRegistry = {
@@ -240,7 +237,7 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
             outputFile: undefined,
             sessionId: "test",
             sessionDir: "test",
-            agentName: "Explore",
+            agentName: "Explorer",
             turnLimits: { maxTurns: undefined, wrapUpTurns: 1 },
             parentContext: undefined,
             lifecycle: { completed() { completed++; } },
@@ -278,9 +275,9 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
   const profileProject = path.join(profileRoot, "project");
   fs.mkdirSync(path.join(profileRoot, "agents"), { recursive: true });
   fs.mkdirSync(path.join(profileProject, ".pi", "agents"), { recursive: true });
-  fs.writeFileSync(path.join(profileRoot, "agents", "Explore.md"), "---\ndescription: global override\n---\nglobal\n");
+  fs.writeFileSync(path.join(profileRoot, "agents", "Explorer.md"), "---\ndescription: global override\n---\nglobal\n");
   fs.writeFileSync(path.join(profileRoot, "agents", "Custom.md"), "---\ndescription: added profile\n---\ncustom\n");
-  fs.writeFileSync(path.join(profileProject, ".pi", "agents", "explore.md"), "---\ndescription: project override\nenabled: false\n---\nproject\n");
+  fs.writeFileSync(path.join(profileProject, ".pi", "agents", "explorer.md"), "---\ndescription: project override\nenabled: false\n---\nproject\n");
 
   const renderedCheck = spawnSync(process.execPath, [
     "--eval",
@@ -303,7 +300,7 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
         const { buildAgentPrompt } = promptsModule;
         const { AgentTool } = toolModule;
         const names = [...DEFAULT_AGENTS.keys()];
-        if (JSON.stringify(names) !== JSON.stringify(["Worker", "Explore", "Research"])) throw new Error("default taxonomy drifted: " + JSON.stringify(names));
+        if (JSON.stringify(names) !== JSON.stringify(["Worker", "Explorer"])) throw new Error("default taxonomy drifted: " + JSON.stringify(names));
         const registry = new AgentTypeRegistry(() => new Map());
         const assert = require("node:assert/strict");
         // SDK callers can request bypassQueue independently of foreground.
@@ -385,25 +382,26 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
         assert.equal(first.consumed, true);
         const builtins = ["read", "bash", "edit", "write", "grep", "find", "ls", "load_skill"];
         if (JSON.stringify(registry.getToolNamesForType("Worker")) !== JSON.stringify(builtins)) throw new Error("Worker tools drifted");
-        if (JSON.stringify(registry.getToolNamesForType("Explore")) !== JSON.stringify(["read", "bash", "grep", "find", "ls", "load_skill"])) throw new Error("Explore tools drifted");
-        if (JSON.stringify(registry.getToolNamesForType("Research")) !== JSON.stringify(["read", "grep", "find", "ls", "load_skill", "web_search", "source_check", "fetch_content", "get_search_content"])) throw new Error("Research tools drifted");
-        if (registry.resolveType("Plan") !== undefined || registry.resolveType("general-purpose") !== undefined) throw new Error("removed built-in alias remains");
-        const customRegistry = new AgentTypeRegistry(() => new Map([
-          ["Plan", { name: "Plan", description: "custom", systemPrompt: "custom", promptMode: "append" }],
-          ["general-purpose", { name: "general-purpose", description: "custom", systemPrompt: "custom", promptMode: "append" }],
-        ]));
-        if (customRegistry.resolveType("PLAN") !== "Plan" || customRegistry.resolveType("GENERAL-PURPOSE") !== "general-purpose") throw new Error("custom removed-name profiles failed");
+        assert.deepEqual(registry.getToolNamesForType("Explorer"), ["read", "bash", "grep", "find", "ls", "load_skill", "web_search", "source_check", "fetch_content", "get_search_content"]);
+        const retired = ["Explore", "Research", "Plan", "general-purpose"];
+        const customRegistry = new AgentTypeRegistry(() => new Map(retired.map(name => [
+          name, { name, description: "custom", systemPrompt: "custom", promptMode: "append" },
+        ])));
+        for (const name of retired) {
+          assert.equal(registry.resolveType(name), undefined);
+          assert.equal(customRegistry.resolveType(name.toUpperCase()), name);
+        }
         const caseOverrideRegistry = new AgentTypeRegistry(() => new Map([
-          ["explore", { name: "explore", description: "user override", systemPrompt: "custom", promptMode: "append", toolNames: ["read"] }],
+          ["explorer", { name: "explorer", description: "user override", systemPrompt: "custom", promptMode: "append", toolNames: ["read"] }],
           ["Custom", { name: "Custom", description: "added profile", systemPrompt: "custom", promptMode: "append" }],
         ]));
-        if (caseOverrideRegistry.resolveType("Explore") !== "explore" || caseOverrideRegistry.getDefaultAgentNames().includes("Explore")) throw new Error("case-variant default override failed");
-        if (caseOverrideRegistry.resolveAgentConfig("EXPLORE").description !== "user override") throw new Error("case-variant override config failed");
+        if (caseOverrideRegistry.resolveType("Explorer") !== "explorer" || caseOverrideRegistry.getDefaultAgentNames().includes("Explorer")) throw new Error("case-variant default override failed");
+        if (caseOverrideRegistry.resolveAgentConfig("EXPLORER").description !== "user override") throw new Error("case-variant override config failed");
         if (!caseOverrideRegistry.getUserAgentNames().includes("Custom")) throw new Error("added custom profile missing");
         const loadedProfiles = customAgentsModule.loadCustomAgents(process.argv[8]);
         const fileRegistry = new AgentTypeRegistry(() => loadedProfiles);
-        if (fileRegistry.resolveType("EXPLORE") !== "explore") throw new Error("project case-variant profile did not override global/default");
-        if (fileRegistry.isValidType("Explore") !== false || fileRegistry.resolveAgentConfig("Explore").description !== "project override") throw new Error("disabled project override was not preserved");
+        if (fileRegistry.resolveType("EXPLORER") !== "explorer") throw new Error("project case-variant profile did not override global/default");
+        if (fileRegistry.isValidType("Explorer") !== false || fileRegistry.resolveAgentConfig("Explorer").description !== "project override") throw new Error("disabled project override was not preserved");
         if (!fileRegistry.getUserAgentNames().includes("Custom")) throw new Error("filesystem custom profile missing");
         const env = { isGitRepo: true, branch: "main", platform: "win32" };
         const { buildSystemPrompt } = await import(require("node:url").pathToFileURL(process.argv[9]).href);
@@ -425,14 +423,17 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
           ["Custom", {name:"Custom", systemPrompt:"CUSTOM", promptMode:"append", toolNames:customTools}],
         ]));
         const cases = [...names, "Custom"].map(type => ({ type }));
-        cases.push({ type: "Research", optOut: true }, { type: "Worker", noUpdates: true });
-        for (const { type, optOut, noUpdates } of cases) {
+        const overrideRegistry = new AgentTypeRegistry(() => new Map([
+          ["Explorer", { name: "Explorer", systemPrompt: "CUSTOM", promptMode: "append", toolNames: registry.getToolNamesForType("Explorer") }],
+        ]));
+        cases.push({ type: "Explorer", optOut: true }, { type: "Explorer", override: true }, { type: "Worker", noUpdates: true });
+        for (const { type, optOut, override, noUpdates } of cases) {
           let child, loader;
           const channels = noUpdates ? ["ask_parent"] : ["ask_parent", "notify_parent"];
           await createSubagentSession({
             type, snapshot: {cwd, systemPrompt: structured}, model:{provider:"test"}, askParent() {}, notifyParent: noUpdates ? undefined : () => {},
           }, {
-            registry: childRegistry,
+            registry: override ? overrideRegistry : childRegistry,
             lifecycle: {spawning() {}, sessionCreated() {}, bound() {}, disposed() {}},
             resolvePromptInheritance: () => "full",
             listParentToolNames: () => ["mcp__browser__read", "mcp__other__write", ...customTools.slice(0,2), ...(optOut ? [] : ["web_enable"])],
@@ -453,7 +454,7 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
                   getActiveToolNames: () => active,
                   setActiveToolsByName: names => { active = names; },
                   async bindExtensions() {
-                    assert.deepEqual(active, type === "Research" && !optOut ? ["read", ...web] : ["read"]);
+                    assert.deepEqual(active, type === "Explorer" && !override && !optOut ? ["read", ...web] : ["read"]);
                   },
                 } };
               },
@@ -463,7 +464,10 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
           assert.deepEqual(child.customTools.map(tool => tool.name), channels);
           assert.ok(prompt.includes("Keep this authority.") && prompt.includes("Keep this project rule."));
           assert.deepEqual(child.excludeTools, ["subagent", "get_subagent_result", "steer_subagent", "abort_subagent"]);
-          if (type === "Custom") {
+          if (override) {
+            assert.ok(prompt.includes("CUSTOM"));
+            assert.deepEqual(child.tools, [...registry.getToolNamesForType(type), ...channels]);
+          } else if (type === "Custom") {
             assert.ok(prompt.includes(preamble) && prompt.includes("CUSTOM"));
             assert.deepEqual(loader.extensionFactories.map(f => f.name), ["codemode", "tool-search", "mcp"]);
             assert.deepEqual(child.tools, ["codemode", "tool_search", "mcp__browser__read", "ask_parent", "notify_parent"]);
@@ -491,23 +495,21 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
           "PROJECT_RULE: preserve project instructions.",
         ].join("\\n") + skillBlock;
         const inherited = { systemPrompt: parentPrompt, cwd: "C:/repo" };
-        const exactTools = {
-          Worker: "read, bash, edit, write, grep, find, ls, and load_skill",
-          Explore: "read, bash, grep, find, ls, and load_skill",
-          Research: "read, grep, find, ls, load_skill, web_search, source_check, fetch_content, and get_search_content",
-        };
         for (const name of names) {
           const config = DEFAULT_AGENTS.get(name);
           if (config.runInBackground !== true) throw new Error(name + " does not default to background execution");
           const rendered = buildAgentPrompt(config, "C:/repo", env, inherited);
           for (const kept of ["AUTHORITY_RULE", "PROJECT_RULE"]) if (!rendered.includes(kept)) throw new Error(name + " lost " + kept);
           for (const removed of ["parent_only_tool", "<available_skills>", ${JSON.stringify(subagentsPatch.PARENT_OWNERSHIP_GUIDELINES[0])}]) if (rendered.includes(removed)) throw new Error(name + " retained " + removed);
-          if (!config.systemPrompt.includes("Default tools before policy filtering: " + exactTools[name] + ".")) throw new Error(name + " prompt/tool allowlist mismatch");
+          if (config.systemPrompt.includes("Default tools before policy filtering")) throw new Error(name + " retained static prose tool list");
           if ((rendered + skillBlock).split("<available_skills>").length - 1 !== 1) throw new Error(name + " duplicates child skills");
           if (rendered.trim().split(/\\s+/).length > 400) throw new Error(name + " effective fixed prompt exceeds 400 words");
           if (name === "Worker") {
             if (!rendered.endsWith("<agent_instructions>\\n" + config.systemPrompt + "\\n</agent_instructions>")) throw new Error("Worker contract is not the final specialist content");
-          } else if (!rendered.endsWith(config.systemPrompt)) throw new Error(name + " specialist prompt is not last");
+          } else {
+            if (!config.systemPrompt.startsWith("# Instructions\\n")) throw new Error(name + " does not close # Environment with # Instructions");
+            if (!rendered.endsWith(config.systemPrompt)) throw new Error(name + " specialist prompt is not last");
+          }
         }
         const definition = new AgentTool({}, {}, { defaultMaxTurns: undefined, maxConcurrent: 4 }, registry, process.argv[2]).toToolDefinition();
         const wordCount = (text) => String(text ?? "").trim().split(/\\s+/).filter(Boolean).length;
@@ -523,8 +525,11 @@ function assertSubagentsArtifact(packageDir, runtimeRoot) {
         for (const name of names) if (!definition.description.includes(DEFAULT_AGENTS.get(name).toolGuideline)) throw new Error(name + " route guideline missing");
         if (definition.description.includes("Use Plan for architecture")) throw new Error("Plan route remains");
         if (definition.description.includes("Provide clear, detailed prompts so the agent can work autonomously")) throw new Error("redundant generic prompt guidance remains");
+        if (definition.description.includes("Subagent results are returned as text")) throw new Error("conflicting summarize-only guideline remains");
         const promptDescription = definition.parameters.properties.prompt.description;
-        if (!promptDescription.includes("One distinct delegated deliverable") || !promptDescription.includes("Name ownership, exclusions, evidence, output, stop, and any reserved main track")) throw new Error("prompt parameter does not enforce distinct ownership");
+        if (!promptDescription.includes("One distinct delegated deliverable") || !promptDescription.includes("Name ownership, exclusions, evidence, output, stop condition, and any reserved main track")) throw new Error("prompt parameter does not enforce distinct ownership");
+        const resumeDescription = definition.parameters.properties.resume.description;
+        if (!resumeDescription.includes("waits until the resumed turn finishes") || !resumeDescription.includes("ignores other fields")) throw new Error("resume parameter does not disclose synchronous wait and ignored fields");
         const backgroundDescription = definition.parameters.properties.run_in_background.description;
         if (!backgroundDescription.includes("PUI built-ins: background; no profile default: foreground") || !backgroundDescription.includes("Omitted uses the selected profile default") || !backgroundDescription.includes("explicit user request")) throw new Error("background parameter does not document execution-mode resolution");
         const typeDescription = definition.parameters.properties.subagent_type.description;

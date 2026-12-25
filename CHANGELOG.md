@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.5.4
+
+- Replaced three built-in subagents with two. `Worker` runs scoped local commands and edits files. `Explorer` uses `bash` for read-only local, Git, and PR inspection and can research web sources. It activates deferred web tools only when the parent registers `web_enable`.
+- Simplified both prompts to describe capabilities and limits. The caller’s prompt specifies the task, such as inspection, research, checks, review, or implementation.
+- Retired the built-in `Explore` and `Research` names without aliases. Unknown types fail closed, and custom profiles remain supported.
+- Updated the subagents policy patch to revision 22 with upgrade and restore support for verified revision 21 installations.
+- Removed the shipped `gpt-*-astra`, `gpt-*-sol`, and `gpt-*-terra` mappings to `gpt-*-luna` so subagents inherit the parent model by default. Updates retire untouched defaults and preserve user-configured mappings.
+
 ## v1.5.3
 
 - Redesigned the in-app update controls with a leftmost bottom-right update button that shows a checking spinner, brief up-to-date confirmation, and blue update-available state, paired with slim hover and persistent (`×`) tooltips, hourly background update checks, and matched crisp 16×16 icons across the update, restart, and quit buttons.

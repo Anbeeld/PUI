@@ -72,6 +72,28 @@ test("reconcileModelMappings removes retired untouched defaults and keeps change
   assert.deepEqual(out._pui.defaultMappings, {});
 });
 
+test("reconcileModelMappings retires only untouched v1.5.3 family defaults", () => {
+  const defaults = {
+    "gpt-*-astra": "gpt-*-luna",
+    "gpt-*-sol": "gpt-*-luna",
+    "gpt-*-terra": "gpt-*-luna",
+  };
+  const previous = { schemaVersion: 1, modelMappings: { ...defaults }, _pui: { defaultMappings: defaults } };
+  const retired = reconcileModelMappings(previous, {});
+  assert.deepEqual(retired.modelMappings, {});
+  assert.deepEqual(retired._pui.defaultMappings, {});
+
+  const custom = { "gpt-*-sol": "gpt-*-terra", opus: "sonnet" };
+  const modelMappings = { ...defaults, ...custom };
+  const edited = reconcileModelMappings({ ...previous, modelMappings }, {});
+  assert.deepEqual(edited.modelMappings, custom);
+  assert.deepEqual(edited._pui.defaultMappings, {});
+
+  const untracked = reconcileModelMappings({ schemaVersion: 1, modelMappings }, {});
+  assert.deepEqual(untracked.modelMappings, modelMappings);
+  assert.deepEqual(untracked._pui.defaultMappings, {});
+});
+
 test("reconcileModelMappings preserves user key casing without creating a duplicate mapping", () => {
   const canonical = "openai-codex/gpt-5.6-sol";
   const userKey = "OpenAI-Codex/GPT-5.6-Sol";
